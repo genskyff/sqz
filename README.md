@@ -7,7 +7,7 @@
 从 [Releases](../../releases) 下载 Windows x64 版本，把 `sqz.exe` 放进 `PATH`；或者用 cargo 安装：
 
 ```shell
-cargo install --git https://github.com/genskyff/sqz --locked
+cargo install --git https://github.com/genskyff/sqz
 ```
 
 ## 用法
