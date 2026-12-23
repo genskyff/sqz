@@ -847,7 +847,7 @@ checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
 
 [[package]]
 name = "sqz"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "bytemuck",
