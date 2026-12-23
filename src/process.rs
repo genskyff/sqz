@@ -174,13 +174,32 @@ fn fit_to_cap(
     // 搜索时的估算偏大，是否达标以定稿为准
     let searched_len = searched.len();
     let hi = search_ceiling.min(99);
+    // 无损已试过，复测 99 即可；上限有损时复测它和下一档
+    let lowest = if split { 99 } else { ceiling.saturating_sub(1) };
     let refine = || encoder.refine(quality, searched);
     let (mut data, mut ready) = if parallel && is_png && found && quality < hi {
-        // 复测和爬升共用预先编码的结果
-        let ahead = climb_start(quality, hi);
-        let (data, batch) =
-            rayon::join(refine, || encode_all(encoder, &ahead, Effort::Final, true));
-        (data?, ahead.into_iter().zip(batch?).collect())
+        let prepare = || -> Result<Vec<_>> {
+            let mut ready = Vec::new();
+            let ahead = if quality + 3 >= lowest {
+                // 靠近上限，复测和爬升共用首批结果
+                climb_start(quality, hi)
+            } else {
+                // 相邻档通常已有试压结果，达标后一起准备下一跳和回退的中点
+                let next = quality + 1;
+                let data = encoder.encode(next, Effort::Final)?;
+                let fits = data.len() as u64 <= cap;
+                ready.push((next, data));
+                if !fits {
+                    return Ok(ready);
+                }
+                vec![quality + 2, quality + 3]
+            };
+            let batch = encode_all(encoder, &ahead, Effort::Final, true)?;
+            ready.extend(ahead.into_iter().zip(batch));
+            Ok(ready)
+        };
+        let (data, batch) = rayon::join(refine, prepare);
+        (data?, batch?)
     } else {
         (refine()?, Vec::new())
     };
@@ -188,8 +207,6 @@ fn fit_to_cap(
     // JPEG、WebP 的估算就是定稿体积，不必复测
     let mut top = None;
     if is_png {
-        // 无损搜索时已有定论，只复测 99；上限有损时复测它和下一档
-        let lowest = if split { 99 } else { ceiling.saturating_sub(1) };
         let candidates = lowest.max(min_quality)..=ceiling.min(99);
         let gap = searched_len as f64 / data.len() as f64;
         let mut retests = 0;

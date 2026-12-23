@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
 use flate2::Compression;
@@ -75,18 +75,61 @@ const COLOR_RGBA: u8 = 6;
 /// 定稿复用滤波结果，最高档更小时才替换 IDAT
 struct Probe {
     quality: u8,
-    fits: bool,
     filtered: Vec<u8>,
     header_len: usize,
     idat_len: usize,
+}
+
+impl Probe {
+    fn refine(self, mut png: Vec<u8>) -> Vec<u8> {
+        if let Some(idat) = zlib_within(BEST_LEVEL, self.idat_len - 1, |w| {
+            w.write_all(&self.filtered)
+        }) {
+            png.truncate(self.header_len);
+            finish(&mut png, &idat);
+        }
+        png
+    }
+}
+
+#[derive(Default)]
+struct Probes {
+    best: Option<Probe>,
+    over: Vec<(Probe, Vec<u8>)>,
+}
+
+impl Probes {
+    fn record(&mut self, probe: Probe, png: &[u8], cap: u64) {
+        if png.len() as u64 <= cap {
+            if self.best.as_ref().is_none_or(|p| probe.quality > p.quality) {
+                self.best = Some(probe);
+            }
+            return;
+        }
+        // 爬升从最低超限档开始，复测从最高档开始
+        let i = self
+            .over
+            .partition_point(|(p, _)| p.quality < probe.quality);
+        if self.over.len() == 2 && i == 1 {
+            return;
+        }
+        self.over.insert(i, (probe, png.to_vec()));
+        if self.over.len() > 2 {
+            self.over.remove(1);
+        }
+    }
+
+    fn take_over(&mut self, quality: u8) -> Option<(Probe, Vec<u8>)> {
+        let i = self.over.iter().position(|(p, _)| p.quality == quality)?;
+        Some(self.over.remove(i))
+    }
 }
 
 pub struct PngJob<'a> {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
-    quant_pixels: OnceLock<Vec<imagequant::RGBA>>,
-    best: Mutex<Option<Probe>>,
+    probes: Mutex<Probes>,
     meta: Metadata<'a>,
     max_colors: u32,
     dither: f32,
@@ -111,8 +154,7 @@ impl<'a> PngJob<'a> {
             width,
             height,
             rgba,
-            quant_pixels: OnceLock::new(),
-            best: Mutex::new(None),
+            probes: Mutex::default(),
             meta,
             max_colors,
             dither,
@@ -125,57 +167,40 @@ impl<'a> PngJob<'a> {
 
     pub fn disable_dither(&mut self) {
         self.dither = 0.0;
-        *self.best.get_mut().unwrap() = None;
+        *self.probes.get_mut().unwrap() = Probes::default();
     }
 
     pub fn encode(&self, quality: u8, effort: Effort) -> Result<Vec<u8>> {
         if quality >= 100 {
             return Ok(self.lossless(effort));
         }
+        if effort == Effort::Final {
+            let cached = self.probes.lock().unwrap().take_over(quality);
+            if let Some((probe, png)) = cached {
+                return Ok(probe.refine(png));
+            }
+        }
         let raster = self.quantize(quality)?;
-        let (filtered, trial) = compress(&raster);
-        let mut png = header(&raster, self.width, self.height, trial.len(), self.meta);
+        let (filtered, idat) = compress(&raster, (effort == Effort::Final).then_some(usize::MAX));
+        let mut png = header(&raster, self.width, self.height, idat.len(), self.meta);
         let header_len = png.len();
-        match effort {
-            Effort::Final => {
-                let idat = refine_idat(&filtered, trial, usize::MAX, raster.rows.len());
-                finish(&mut png, &idat);
-            }
-            Effort::Search { cap } => {
-                finish(&mut png, &trial);
-                let fits = png.len() as u64 <= cap;
-                let mut best = self.best.lock().unwrap();
-                // 并行试探完成顺序不定，按搜索规则保留一份
-                if best.as_ref().is_none_or(|p| {
-                    if fits {
-                        !p.fits || quality > p.quality
-                    } else {
-                        !p.fits && quality < p.quality
-                    }
-                }) {
-                    *best = Some(Probe {
-                        quality,
-                        fits,
-                        filtered,
-                        header_len,
-                        idat_len: trial.len(),
-                    });
-                }
-            }
+        finish(&mut png, &idat);
+        if let Effort::Search { cap } = effort {
+            let probe = Probe {
+                quality,
+                filtered,
+                header_len,
+                idat_len: idat.len(),
+            };
+            self.probes.lock().unwrap().record(probe, &png, cap);
         }
         Ok(png)
     }
 
-    pub fn refine(&self, quality: u8, mut searched: Vec<u8>) -> Result<Vec<u8>> {
-        let probe = self.best.lock().unwrap().take();
+    pub fn refine(&self, quality: u8, searched: Vec<u8>) -> Result<Vec<u8>> {
+        let probe = self.probes.lock().unwrap().best.take();
         if let Some(p) = probe.filter(|p| p.quality == quality) {
-            if let Some(idat) =
-                zlib_within(BEST_LEVEL, p.idat_len - 1, |w| w.write_all(&p.filtered))
-            {
-                searched.truncate(p.header_len);
-                finish(&mut searched, &idat);
-            }
-            return Ok(searched);
+            return Ok(p.refine(searched));
         }
         // 体积非单调时，缓存的质量可能高于搜索结果
         let refined = self.encode(quality, Effort::Final)?;
@@ -188,14 +213,7 @@ impl<'a> PngJob<'a> {
 
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn quantize(&self, quality: u8) -> Result<Raster> {
-        let pixels = self.quant_pixels.get_or_init(|| {
-            self.rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&[r, g, b, a]| imagequant::RGBA::new(r, g, b, a))
-                .collect()
-        });
+        let pixels = bytemuck::cast_slice(&self.rgba);
         let quant_err = |e: imagequant::Error| anyhow!("PNG 量化失败：{e}");
         let mut attr = imagequant::new();
         attr.set_max_colors(self.max_colors).map_err(quant_err)?;
@@ -206,8 +224,11 @@ impl<'a> PngJob<'a> {
         let mut result = attr.quantize(&mut image).map_err(quant_err)?;
         result.set_dithering_level(self.dither).map_err(quant_err)?;
         let (palette, indices) = result.remapped(&mut image).map_err(quant_err)?;
-        let palette: Vec<_> = palette.iter().map(|c| [c.r, c.g, c.b, c.a]).collect();
-        Ok(Raster::indexed(&palette, &indices, self.width))
+        Ok(Raster::indexed(
+            bytemuck::cast_slice(&palette),
+            indices,
+            self.width,
+        ))
     }
 
     fn lossless(&self, effort: Effort) -> Vec<u8> {
@@ -217,7 +238,7 @@ impl<'a> PngJob<'a> {
 
         let mut candidates = vec![Raster::truecolor(&self.rgba, self.width, gray, opaque)];
         if let Some((palette, indices)) = exact_palette(&self.rgba) {
-            candidates.push(Raster::indexed(&palette, &indices, self.width));
+            candidates.push(Raster::indexed(&palette, indices, self.width));
         }
         let best_within = match effort {
             Effort::Search { cap } => usize::try_from(cap).unwrap_or(usize::MAX),
@@ -226,8 +247,7 @@ impl<'a> PngJob<'a> {
         let (raster, idat) = candidates
             .into_par_iter()
             .map(|r| {
-                let (filtered, trial) = compress(&r);
-                let idat = refine_idat(&filtered, trial, best_within, r.rows.len());
+                let (_, idat) = compress(&r, Some(best_within));
                 (r, idat)
             })
             .min_by_key(|(_, idat)| idat.len())
@@ -251,26 +271,34 @@ struct Raster {
 
 impl Raster {
     fn truecolor(rgba: &[u8], width: u32, gray: bool, opaque: bool) -> Self {
-        let (color_type, channels): (u8, &[usize]) = match (gray, opaque) {
-            (true, true) => (COLOR_GRAY, &[0]),
-            (true, false) => (COLOR_GRAY_ALPHA, &[0, 3]),
-            (false, true) => (COLOR_RGB, &[0, 1, 2]),
-            (false, false) => (COLOR_RGBA, &[0, 1, 2, 3]),
-        };
-        let rows = if channels.len() == 4 {
-            rgba.to_vec()
-        } else {
-            rgba.as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|p| channels.iter().map(move |&c| p[c]))
-                .collect()
+        let pixels = rgba.as_chunks::<4>().0;
+        let (color_type, filter_bpp, rows) = match (gray, opaque) {
+            (true, true) => (COLOR_GRAY, 1, pixels.iter().map(|p| p[0]).collect()),
+            (true, false) => (
+                COLOR_GRAY_ALPHA,
+                2,
+                pixels
+                    .iter()
+                    .map(|p| [p[0], p[3]])
+                    .collect::<Vec<_>>()
+                    .into_flattened(),
+            ),
+            (false, true) => (
+                COLOR_RGB,
+                3,
+                pixels
+                    .iter()
+                    .map(|p| [p[0], p[1], p[2]])
+                    .collect::<Vec<_>>()
+                    .into_flattened(),
+            ),
+            (false, false) => (COLOR_RGBA, 4, rgba.to_vec()),
         };
         Self {
             color_type,
             bit_depth: 8,
-            filter_bpp: channels.len(),
-            row_bytes: width as usize * channels.len(),
+            filter_bpp,
+            row_bytes: width as usize * filter_bpp,
             rows,
             plte: Vec::new(),
             trns: Vec::new(),
@@ -278,9 +306,9 @@ impl Raster {
     }
 
     /// 半透明色排在前面，tRNS 才能截短
-    fn indexed(palette: &[[u8; 4]], indices: &[u8], width: u32) -> Self {
+    fn indexed(palette: &[[u8; 4]], mut indices: Vec<u8>, width: u32) -> Self {
         let mut used = [false; 256];
-        for &i in indices {
+        for &i in &indices {
             used[usize::from(i)] = true;
         }
         let mut order: Vec<usize> = (0..palette.len()).filter(|&i| used[i]).collect();
@@ -299,20 +327,31 @@ impl Raster {
         let width = width as usize;
         let depth = usize::from(bit_depth);
         let row_bytes = (width * depth).div_ceil(8);
-        let mut rows = vec![0u8; row_bytes * (indices.len() / width)];
-        for (row_in, row_out) in indices
-            .chunks_exact(width)
-            .zip(rows.chunks_exact_mut(row_bytes))
-        {
-            for (x, &i) in row_in.iter().enumerate() {
-                let bit = x * depth;
-                row_out[bit / 8] |= remap[usize::from(i)] << (8 - depth - bit % 8);
+        let rows = if bit_depth == 8 {
+            if order.iter().copied().ne(0..order.len()) {
+                for i in &mut indices {
+                    *i = remap[usize::from(*i)];
+                }
             }
-        }
+            indices
+        } else {
+            let mut rows = vec![0u8; row_bytes * (indices.len() / width)];
+            for (row_in, row_out) in indices
+                .chunks_exact(width)
+                .zip(rows.chunks_exact_mut(row_bytes))
+            {
+                for (x, &i) in row_in.iter().enumerate() {
+                    let bit = x * depth;
+                    row_out[bit / 8] |= remap[usize::from(i)] << (8 - depth - bit % 8);
+                }
+            }
+            rows
+        };
 
         let plte = order
             .iter()
-            .flat_map(|&i| palette[i][..3].to_vec())
+            .flat_map(|&i| &palette[i][..3])
+            .copied()
             .collect();
         let trns = order
             .iter()
@@ -377,7 +416,7 @@ const INDEXED_FILTERS: [Filter; 2] = [Filter::Fixed(0), Filter::MinSum];
 
 /// 保留最小的 IDAT 和对应的滤波结果
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-fn compress(raster: &Raster) -> (Vec<u8>, Vec<u8>) {
+fn compress(raster: &Raster, refine_limit: Option<usize>) -> (Vec<u8>, Vec<u8>) {
     let filters: &[Filter] = if raster.color_type == COLOR_INDEXED || raster.bit_depth < 8 {
         &INDEXED_FILTERS
     } else {
@@ -388,23 +427,38 @@ fn compress(raster: &Raster) -> (Vec<u8>, Vec<u8>) {
         apply_filter(raster, filter, &mut out).expect("写入 Vec 不会失败");
         out
     };
-    let (filter, filtered, trial) = filters
+    // 索引图通常不滤波更小，提前压最高档，仍按试探档选滤波器
+    let speculate = raster.color_type == COLOR_INDEXED
+        && refine_limit == Some(usize::MAX)
+        && rayon::current_num_threads() >= 3;
+    let (filter, filtered, trial, best) = filters
         .par_iter()
         .map(|&f| {
             // 固定滤波按需重算，MinSum 开销较大，保留结果
             if raster.color_type != COLOR_INDEXED && matches!(f, Filter::Fixed(_)) {
                 let trial = zlib_within(PROBE_LEVEL, usize::MAX, |w| apply_filter(raster, f, w))
                     .expect("不设上限就不会中止");
-                (f, None, trial)
+                (f, None, trial, None)
             } else {
                 let filtered = buffered(f);
-                let trial = zlib(&filtered, PROBE_LEVEL);
-                (f, Some(filtered), trial)
+                let probe = || zlib(&filtered, PROBE_LEVEL);
+                let (trial, best) = if speculate && matches!(f, Filter::Fixed(0)) {
+                    rayon::join(probe, || Some(zlib(&filtered, BEST_LEVEL)))
+                } else {
+                    (probe(), None)
+                };
+                (f, Some(filtered), trial, best)
             }
         })
-        .min_by_key(|(_, _, z)| z.len())
+        .min_by_key(|(_, _, z, _)| z.len())
         .expect("至少有一个滤波策略");
-    (filtered.unwrap_or_else(|| buffered(filter)), trial)
+    let filtered = filtered.unwrap_or_else(|| buffered(filter));
+    let idat = match (refine_limit, best) {
+        (_, Some(best)) if best.len() < trial.len() => best,
+        (Some(limit), None) => refine_idat(&filtered, trial, limit, raster.rows.len()),
+        _ => trial,
+    };
+    (filtered, idat)
 }
 
 fn refine_idat(filtered: &[u8], trial: Vec<u8>, limit: usize, raw_len: usize) -> Vec<u8> {
@@ -574,11 +628,22 @@ mod tests {
 
     #[test]
     fn lossless_roundtrip_truecolor() {
-        let src = gradient(37, 23);
-        let job = PngJob::new(37, 23, src.clone(), 256, 1.0, Metadata::default());
-        for effort in [Effort::Search { cap: u64::MAX }, Effort::Final] {
-            let png = job.encode(100, effort).unwrap();
-            assert_eq!(decode(&png, 1).unwrap().pixels.into_rgba(), src);
+        for (gray, alpha) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut src = gradient(37, 23);
+            for [r, g, b, a] in src.as_chunks_mut::<4>().0 {
+                if alpha {
+                    *a = (*g).max(1);
+                }
+                if gray {
+                    *g = *r;
+                    *b = *r;
+                }
+            }
+            let job = PngJob::new(37, 23, src.clone(), 256, 1.0, Metadata::default());
+            for effort in [Effort::Search { cap: u64::MAX }, Effort::Final] {
+                let png = job.encode(100, effort).unwrap();
+                assert_eq!(decode(&png, 1).unwrap().pixels.into_rgba(), src);
+            }
         }
     }
 
@@ -591,6 +656,17 @@ mod tests {
             .encode(100, Effort::Final)
             .unwrap();
         assert_eq!(decode(&png, 1).unwrap().pixels.into_rgba(), src);
+    }
+
+    #[test]
+    fn indexed_remaps_eight_bit_indices_after_palette_reordering() {
+        let mut palette: Vec<_> = (0..19).map(|i| [i, 0, 0, 255]).collect();
+        palette[17][3] = 128;
+        let raster = Raster::indexed(&palette, (1..19).collect(), 9);
+        assert_eq!(raster.trns, [128]);
+        for (i, &index) in raster.rows.iter().enumerate() {
+            assert_eq!(raster.plte[usize::from(index) * 3], palette[i + 1][0]);
+        }
     }
 
     /// 随机色块平铺：试探档位比最高档大四成以上
@@ -642,10 +718,27 @@ mod tests {
         let probe = Effort::Search { cap: u64::MAX };
         let winner = job.encode(80, probe).unwrap();
         job.encode(30, probe).unwrap();
-        assert_eq!(job.best.lock().unwrap().as_ref().unwrap().quality, 80);
+        assert_eq!(
+            job.probes.lock().unwrap().best.as_ref().unwrap().quality,
+            80
+        );
         let refined = job.refine(80, winner).unwrap();
         assert_eq!(refined, job.encode(80, Effort::Final).unwrap());
         decode(&refined, 1).unwrap();
+    }
+
+    #[test]
+    fn over_limit_probes_reuse_both_ends_regardless_of_order() {
+        let job = PngJob::new(64, 48, gradient(64, 48), 256, 1.0, Metadata::default());
+        for q in [70, 80, 60, 99, 75] {
+            job.encode(q, Effort::Search { cap: 0 }).unwrap();
+        }
+        assert_eq!(job.probes.lock().unwrap().over.len(), 2);
+        for q in [60, 99] {
+            let cached = job.encode(q, Effort::Final).unwrap();
+            assert_eq!(cached, job.encode(q, Effort::Final).unwrap());
+        }
+        assert!(job.probes.lock().unwrap().over.is_empty());
     }
 
     #[test]
@@ -654,7 +747,9 @@ mod tests {
         let mut job = PngJob::new(64, 64, src.clone(), 256, 1.0, Metadata::default());
         let probe = Effort::Search { cap: u64::MAX };
         job.encode(50, probe).unwrap();
+        job.encode(60, Effort::Search { cap: 0 }).unwrap();
         job.disable_dither();
+        assert!(job.probes.lock().unwrap().over.is_empty());
         let searched = job.encode(50, probe).unwrap();
         let after = job.refine(50, searched).unwrap();
         let fresh = PngJob::new(64, 64, src, 256, 0.0, Metadata::default())
