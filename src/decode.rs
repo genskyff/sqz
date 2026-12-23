@@ -2,7 +2,7 @@ use std::f32::consts::PI;
 use std::io::Cursor;
 
 use anyhow::{Context, Result, anyhow, bail};
-use heic::heif::{ColorInfo, FourCC, HeifContainer, Item, ItemType, Transform};
+use heic::heif::{FourCC, HeifContainer, Item, ItemType, Transform};
 use heic::{DecoderConfig, PixelLayout};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
@@ -232,9 +232,7 @@ pub fn decode(data: &[u8], input_count: usize) -> Result<Decoded> {
     match sniff(data) {
         Some(InputFormat::Png) => decode_with_image(data, ImageFormat::Png),
         Some(InputFormat::Jpeg) => decode_with_image(data, ImageFormat::Jpeg),
-        Some(InputFormat::Heic) => {
-            decode_heic(data, rayon::current_num_threads().div_ceil(input_count))
-        }
+        Some(InputFormat::Heic) => decode_heic(data, input_count),
         Some(InputFormat::Webp) => decode_webp(data),
         None => bail!("{UNSUPPORTED_INPUT}"),
     }
@@ -263,102 +261,83 @@ fn decode_with_image(data: &[u8], image_format: ImageFormat) -> Result<Decoded> 
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-fn decode_heic(data: &[u8], threads: usize) -> Result<Decoded> {
-    let container =
-        heic::heif::parse(data, &heic::Unstoppable).map_err(|e| anyhow!("HEIC 解析失败：{e}"))?;
-    let item = container.primary_item().context("HEIC 缺少主图")?;
-    let (width, height, pixels) =
-        heic_pixels(data, &container, &item, threads).map_err(|e| anyhow!("HEIC 解码失败：{e}"))?;
-    let icc = match item.color_info {
-        Some(ColorInfo::IccProfile(icc)) => Some(icc),
-        _ => None,
-    };
-    // 与 heic 一样读取首个有效的可选元数据项
-    let exif = container
-        .item_infos
-        .iter()
-        .filter(|info| info.item_type == FourCC(*b"Exif"))
-        .find_map(|info| {
-            let raw = container.get_item_data(info.item_id).ok()?;
-            // TIFF 偏移量从偏移字段结束处算起
-            let offset = u32::from_be_bytes(*raw.first_chunk()?) as usize;
-            let start = 4usize.checked_add(offset)?;
-            (start < raw.len()).then_some((raw, start))
-        });
-    let exif = exif.as_ref().map(|(raw, start)| &raw[*start..]);
-    let xmp = container
-        .item_infos
-        .iter()
-        .filter(|info| {
-            info.item_type == FourCC(*b"mime")
-                && (info.content_type.contains("xmp") || info.content_type.contains("rdf+xml"))
-        })
-        .find_map(|info| container.get_item_data(info.item_id).ok());
-    // 像素已按 irot/imir 转正，iPhone 的 MWG 区域优先按 EXIF 方向换算
-    let regions = exif
+fn decode_heic(data: &[u8], input_count: usize) -> Result<Decoded> {
+    let info = heic::ImageInfo::from_bytes(data).map_err(|e| anyhow!("HEIC 解析失败：{e}"))?;
+    let workers = rayon::current_num_threads();
+    let threads = workers.div_ceil(input_count);
+    // 单图并行转 RGB 更快，批量流式解码更省内存
+    let stream = threads < workers && !info.has_alpha;
+    let mut rgb_len = None;
+    // 像素已转正，iPhone 的 MWG 区域优先按 EXIF 方向换算
+    let mut regions = info
+        .exif
+        .as_deref()
         .and_then(tiff_exif)
         .and_then(Orientation::from_exif_chunk)
         .filter(|&o| o != Orientation::NoTransforms)
-        .map_or_else(
-            || heic_reorientation(&item.transforms),
-            |o| Reorientation::from_exif(o.to_exif()),
-        );
+        .map(|o| Reorientation::from_exif(o.to_exif()));
+    let need_transforms = info.xmp.is_some() && regions.is_none();
+    if stream || need_transforms {
+        let container = heic::heif::parse(data, &heic::Unstoppable)
+            .map_err(|e| anyhow!("HEIC 解析失败：{e}"))?;
+        let item = container.primary_item().context("HEIC 缺少主图")?;
+        if stream {
+            rgb_len = streaming_rgb_len(&container, &item);
+        }
+        if need_transforms {
+            regions = Some(heic_reorientation(&item.transforms));
+        }
+    }
+    let (width, height, pixels) = heic_pixels(data, threads, info.has_alpha, rgb_len)
+        .map_err(|e| anyhow!("HEIC 解码失败：{e}"))?;
     Ok(Decoded::new(
         width,
         height,
         pixels,
-        icc,
-        exif,
-        xmp.as_deref(),
-        regions,
+        info.icc_profile,
+        info.exif.as_deref(),
+        info.xmp.as_deref(),
+        regions.unwrap_or_default(),
     ))
 }
 
 fn heic_pixels(
     data: &[u8],
-    container: &HeifContainer<'_>,
-    item: &Item,
     threads: usize,
+    alpha: bool,
+    rgb_len: Option<usize>,
 ) -> heic::Result<(u32, u32, Pixels)> {
     let config = DecoderConfig::new();
-    if let Some(len) = streaming_rgb_len(container, item, threads) {
+    let layout = if alpha {
+        PixelLayout::Rgba8
+    } else {
+        PixelLayout::Rgb8
+    };
+    let request = config
+        .decode_request(data)
+        .with_output_layout(layout)
+        .with_max_threads(threads);
+    if let Some(len) = rgb_len {
         let mut rgb = vec![0; len];
-        let (w, h) = config
-            .decode_request(data)
-            .with_output_layout(PixelLayout::Rgb8)
-            .decode_into(&mut rgb)?;
+        let (w, h) = request.decode_into(&mut rgb)?;
         return Ok((w, h, Pixels::Rgb(rgb)));
     }
 
-    let frame = config.decode_to_frame(data)?;
-    let pixels = if frame.alpha_plane.is_some() {
-        Pixels::Rgba(frame.to_rgba()?)
+    let out = request.decode()?;
+    let pixels = if alpha {
+        Pixels::Rgba(out.data)
     } else {
-        Pixels::Rgb(frame.to_rgb()?)
+        Pixels::Rgb(out.data)
     };
-    Ok((frame.cropped_width(), frame.cropped_height(), pixels))
+    Ok((out.width, out.height, pixels))
 }
 
-fn streaming_rgb_len(container: &HeifContainer<'_>, item: &Item, threads: usize) -> Option<usize> {
+fn streaming_rgb_len(container: &HeifContainer<'_>, item: &Item) -> Option<usize> {
     if item.item_type != ItemType::Grid || !item.transforms.is_empty() {
         return None;
     }
     let grid = container.get_item_data(item.id).ok()?;
     let &[_, flags, rows, cols] = grid.first_chunk()?;
-    // 流式解码只并行处理一行，列数不足时整帧更快
-    if usize::from(cols) + 1 < threads {
-        return None;
-    }
-    if container
-        .find_all_auxiliary_items(item.id)
-        .iter()
-        .any(|(_, urn)| {
-            urn.starts_with("urn:mpeg:hevc:2015:auxid:1")
-                || urn.starts_with("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha")
-        })
-    {
-        return None;
-    }
     let (w, h) = item.dimensions?;
     // decode_into 预分配前沿用 heic 整帧解码的尺寸和内存上限
     if !(1..=16384).contains(&w)
@@ -469,21 +448,30 @@ mod tests {
     }
 
     #[test]
-    fn heic_streams_only_matching_grids_with_enough_columns() {
+    fn heic_streams_only_matching_grids_without_transforms() {
         let data = std::fs::read(sample("sample.heic")).unwrap();
         let container = heic::heif::parse(&data, &heic::Unstoppable).unwrap();
         let mut item = container.primary_item().unwrap();
-        assert_eq!(
-            streaming_rgb_len(&container, &item, 8),
-            Some(4000 * 3000 * 3)
-        );
-        assert_eq!(streaming_rgb_len(&container, &item, 16), None);
+        assert_eq!(streaming_rgb_len(&container, &item), Some(4000 * 3000 * 3));
         item.dimensions = Some((3999, 3000));
-        assert_eq!(streaming_rgb_len(&container, &item, 4), None);
+        assert_eq!(streaming_rgb_len(&container, &item), None);
         item.dimensions = Some((4000, 3000));
         item.transforms
             .push(Transform::Rotation(heic::heif::ImageRotation { angle: 90 }));
-        assert_eq!(streaming_rgb_len(&container, &item, 4), None);
+        assert_eq!(streaming_rgb_len(&container, &item), None);
+    }
+
+    #[test]
+    fn heic_batch_matches_single_image() {
+        let data = std::fs::read(sample("sample.heic")).unwrap();
+        let single = decode(&data, 1).unwrap();
+        let batch = decode(&data, 2).unwrap();
+        assert_eq!((batch.width, batch.height), (4000, 3000));
+        assert_eq!(batch.exif, single.exif);
+        let (Pixels::Rgb(a), Pixels::Rgb(b)) = (single.pixels, batch.pixels) else {
+            panic!("不透明 HEIC 应解码为 RGB");
+        };
+        assert!(a == b);
     }
 
     #[test]

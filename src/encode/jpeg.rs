@@ -1,5 +1,7 @@
 use anyhow::{Result, anyhow};
-use zenjpeg::encoder::{ChromaSubsampling, EncoderConfig, Exif, PixelLayout, Quality};
+use zenjpeg::encoder::{
+    ChromaSubsampling, EncoderConfig, Exif, OptimizationPreset, PixelLayout, Quality,
+};
 
 use super::{icc_matches, is_gray, is_opaque};
 use crate::cli::{Chroma, Rgb};
@@ -70,6 +72,7 @@ impl<'a> JpegJob<'a> {
         } else {
             EncoderConfig::ycbcr(q, self.chroma)
         }
+        .optimization(OptimizationPreset::JpegliProgressive)
         // Claude API 等解码器拒收带 restart marker 的渐进式 JPEG
         .restart_mcu_rows(0);
         let mut request = config.request();

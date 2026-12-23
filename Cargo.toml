@@ -11,15 +11,15 @@ clap = { version = "4.6.10", features = ["derive"] }
 crc32fast = "1.5.6"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 glob = "0.3.4"
-heic = { version = "0.1.6", features = ["parallel"] }
-hotpath = { version = "0.33.3", optional = true }
+heic = { version = "0.2.1", features = ["backend-rust", "parallel"] }
+hotpath = { version = "0.34.0", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 imagequant = "4.4.1"
 rayon = "1.12.0"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-zenjpeg = { version = "0.8.4", default-features = false, features = ["parallel", "yuv"] }
-zenwebp = "0.4.6"
+zenjpeg = { version = "0.9.1", default-features = false, features = ["parallel"] }
+zenwebp = "0.5.2"
 
 [features]
 hotpath = ["dep:hotpath", "hotpath/hotpath"]
