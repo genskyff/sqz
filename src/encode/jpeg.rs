@@ -3,6 +3,7 @@ use zenjpeg::encoder::{ChromaSubsampling, EncoderConfig, Exif, PixelLayout, Qual
 
 use super::{icc_matches, is_gray, is_opaque};
 use crate::cli::{Chroma, Rgb};
+use crate::decode::Pixels;
 use crate::meta::Metadata;
 
 /// APP1 段的容量；超出时编码器会截断成坏数据，宁可不写
@@ -23,21 +24,27 @@ impl<'a> JpegJob<'a> {
     pub fn new(
         width: u32,
         height: u32,
-        rgba: Vec<u8>,
+        pixels: Pixels,
         chroma: Chroma,
         background: Rgb,
         meta: Metadata<'a>,
     ) -> Self {
-        let opaque = is_opaque(&rgba);
-        let gray = opaque && meta.icc.is_none_or(|p| icc_matches(p, true)) && is_gray(&rgba);
-        let (pixels, layout) = if gray {
-            let luma = rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
-            (luma, PixelLayout::Gray8Srgb)
-        } else if opaque {
-            (rgba, PixelLayout::Rgba8Srgb)
-        } else {
-            (flatten(&rgba, background.0), PixelLayout::Rgb8Srgb)
+        let allow_gray = meta.icc.is_none_or(|p| icc_matches(p, true));
+        let (pixels, layout) = match pixels {
+            Pixels::Rgb(rgb) if allow_gray && is_gray::<3>(&rgb) => {
+                (rgb.into_iter().step_by(3).collect(), PixelLayout::Gray8Srgb)
+            }
+            Pixels::Rgb(rgb) => (rgb, PixelLayout::Rgb8Srgb),
+            Pixels::Rgba(rgba) if !is_opaque(&rgba) => {
+                (flatten(&rgba, background.0), PixelLayout::Rgb8Srgb)
+            }
+            Pixels::Rgba(rgba) if allow_gray && is_gray::<4>(&rgba) => (
+                rgba.into_iter().step_by(4).collect(),
+                PixelLayout::Gray8Srgb,
+            ),
+            Pixels::Rgba(rgba) => (rgba, PixelLayout::Rgba8Srgb),
         };
+        let gray = layout == PixelLayout::Gray8Srgb;
         Self {
             width,
             height,
@@ -117,8 +124,15 @@ mod tests {
                 exif: Some(exif),
                 xmp: Some(xmp),
             };
-            let job = JpegJob::new(8, 4, rgba.clone(), Chroma::C420, Rgb([255; 3]), meta);
-            decode(&job.encode(80).unwrap()).unwrap()
+            let job = JpegJob::new(
+                8,
+                4,
+                Pixels::Rgba(rgba.clone()),
+                Chroma::C420,
+                Rgb([255; 3]),
+                meta,
+            );
+            decode(&job.encode(80).unwrap(), 1).unwrap()
         };
         // 读回时转了方向，说明 EXIF 写进去了
         let out = encode(ROTATED_TIFF, ROTATED_XMP);

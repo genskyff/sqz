@@ -23,23 +23,23 @@ pub struct SearchResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
+    /// JPEG、WebP 用实测体积插值，收敛慢时退回二分
+    Interpolate,
     /// 先试上限，失败后往下二分
     Ceiling,
-    /// 上限走另一条编码路径，超限说明不了有损区间：再试下限，也超限就收工。
-    /// `parallel` 时上限、次上限、下限一起试
+    /// 串行先试无损，再试下限和有损上限
     SplitCeiling { parallel: bool },
-    /// 先试下限，超限就收工；下限体积离上限不到 `GALLOP_RATIO` 倍就倍增，否则二分
+    /// 先试下限，接近目标时倍增，否则二分
     Floor,
 }
 
-/// 上限不到下限体积的这么多倍时，答案多半贴着下限，倍增比二分省。经验值
+/// 目标接近下限体积时，倍增比二分省
 const GALLOP_RATIO: f64 = 3.0;
 
-/// 折算后的估算在上限的这么多倍以内才值得复测。经验值
+/// 只复测校正后接近上限的质量
 const RETEST_MARGIN: f64 = 1.3;
 
-/// 在 [lo, hi] 中找输出不超过 `cap` 字节的最高质量；体积偶有回落也只认真正不超限的。
-/// `lookahead` 时把接下来可能要试的质量一并交给 `encode` 并行编码，试探顺序和结果不变。
+/// 在 [lo, hi] 内搜索不超过 `cap` 字节的最高质量
 pub fn fit_size(
     lo: u8,
     hi: u8,
@@ -53,18 +53,14 @@ pub fn fit_size(
     let mut first = match order {
         Order::Floor => vec![lo],
         Order::SplitCeiling { parallel: true } => vec![hi, hi.saturating_sub(1).max(lo), lo],
-        Order::Ceiling | Order::SplitCeiling { parallel: false } => vec![hi],
+        Order::Interpolate | Order::Ceiling | Order::SplitCeiling { parallel: false } => vec![hi],
     };
     first.dedup();
-    let batch = encode(&first)?;
-
     let mut search = Search::new(&mut encode, cap, lookahead);
-    search.tries = first.len() as u32;
-    for (q, data) in first.into_iter().zip(batch) {
-        search.record(q, data);
-    }
+    search.batch(&first)?;
 
     match order {
+        Order::Interpolate => search.interpolate(lo, hi)?,
         Order::Floor => {
             // 下限都超限就到此为止
             if let Some((_, data)) = &search.best {
@@ -74,28 +70,29 @@ pub fn fit_size(
                 search.bisect(lo, hi)?;
             }
         }
-        Order::SplitCeiling { parallel: false } => {
-            let floor_fails = search.best.is_none() && lo < hi && !search.probe(lo, [None; 2])?;
-            if !floor_fails {
+        Order::SplitCeiling { parallel: false } if search.best.is_none() && lo < hi => {
+            if search.probe(lo, [None; 2])? && hi - lo > 1 {
+                search.probe(hi - 1, [None; 2])?;
                 search.bisect(lo, hi)?;
             }
         }
-        Order::Ceiling | Order::SplitCeiling { parallel: true } => search.bisect(lo, hi)?,
+        Order::Ceiling | Order::SplitCeiling { .. } => search.bisect(lo, hi)?,
     }
     Ok(search.finish())
 }
 
-/// 从不超限的 `quality` 往上找，返回 (质量, 数据, 编码次数)：定稿比估算小，估算时超限的
-/// 更高质量也可能放得下。先倍增，越界后在缺口里二分；`encode` 按定稿档位编码。
+/// 定稿比估算小时，先倍增再二分，尝试更高质量
 pub fn climb(
     quality: u8,
     data: Vec<u8>,
     hi: u8,
     cap: u64,
     lookahead: bool,
+    ready: Vec<Sample>,
     mut encode: impl FnMut(&[u8]) -> Result<Vec<Vec<u8>>>,
 ) -> Result<(u8, Vec<u8>, u32)> {
     let mut search = Search::new(&mut encode, cap, lookahead);
+    search.ahead = ready;
     search.record(quality, data);
     search.gallop(hi)?;
     search.bisect(quality, hi)?;
@@ -118,15 +115,15 @@ pub fn climb_start(quality: u8, hi: u8) -> Vec<u8> {
     start
 }
 
-/// 体积不一定单调，估算又偏大，最高的质量可能被误判超限，而 [`climb`] 爬不过中间的高峰：
-/// 从高到低复测估算够近的质量，没试探过的借用最近更高质量的估算。
-/// `gap` 是这张图上估算体积与定稿体积之比。
+/// 体积非单调时，逆序复测可能被 [`climb`] 跳过的高质量
+/// `gap` 为估算体积与定稿体积之比
 pub fn retest_top(
     candidates: RangeInclusive<u8>,
     above: Option<u8>,
     cap: u64,
     gap: f64,
     probes: &[(u8, usize)],
+    ready: &mut Vec<Sample>,
     mut encode: impl FnMut(u8) -> Result<Vec<u8>>,
 ) -> Result<Option<(u8, Vec<u8>)>> {
     for q in candidates.rev() {
@@ -142,9 +139,15 @@ pub fn retest_top(
         if estimate.is_none_or(|size| size as f64 / gap > cap as f64 * RETEST_MARGIN) {
             continue;
         }
-        let data = encode(q)?;
-        if data.len() as u64 <= cap {
-            return Ok(Some((q, data)));
+        let i = match ready.iter().position(|(p, _)| *p == q) {
+            Some(i) => i,
+            None => {
+                ready.push((q, encode(q)?));
+                ready.len() - 1
+            }
+        };
+        if ready[i].1.len() as u64 <= cap {
+            return Ok(Some(ready.swap_remove(i)));
         }
     }
     Ok(None)
@@ -195,18 +198,33 @@ impl<'a> Search<'a> {
         fits
     }
 
+    fn batch(&mut self, qs: &[u8]) -> Result<()> {
+        for (&q, data) in qs.iter().zip((self.encode)(qs)?) {
+            self.tries += 1;
+            self.record(q, data);
+        }
+        Ok(())
+    }
+
     /// `next` 是 `q` 不超限、超限时各自接着要试的质量
     fn probe(&mut self, q: u8, next: [Option<u8>; 2]) -> Result<bool> {
         let data = match self.ahead.iter().position(|(a, _)| *a == q) {
             Some(i) => self.ahead.swap_remove(i).1,
             None => {
+                // 保留后续还会用到的预读结果
+                let (l, h) = self.untested(0, 100);
+                self.ahead.retain(|(a, _)| (l..=h).contains(&i32::from(*a)));
                 let mut batch = vec![q];
                 if self.lookahead {
-                    batch.extend(next.into_iter().flatten());
+                    batch.extend(
+                        next.into_iter()
+                            .flatten()
+                            .filter(|p| !self.ahead.iter().any(|(a, _)| a == p)),
+                    );
                 }
                 let mut encoded = (self.encode)(&batch)?.into_iter();
                 let data = encoded.next().expect("每个质量都应有结果");
-                self.ahead = batch.into_iter().skip(1).zip(encoded).collect();
+                self.ahead.extend(batch.into_iter().skip(1).zip(encoded));
                 data
             }
         };
@@ -235,6 +253,53 @@ impl<'a> Search<'a> {
                 l = m + 1;
             } else {
                 h = m - 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// 对数体积局部近似线性，单侧收敛时用最近两档的斜率
+    fn estimate(&self, slow: bool) -> Option<i32> {
+        let (lo, good) = self.best.as_ref()?;
+        let (hi, bad) = self.fail.as_ref()?;
+        let ((x, a), (y, b)) = match self.probes.as_slice() {
+            [.., prev, last] if slow && !self.lookahead && prev.1 != last.1 => (*prev, *last),
+            _ => ((*lo, good.len()), (*hi, bad.len())),
+        };
+        let t = (self.cap as f64 / a as f64).ln() / (b as f64 / a as f64).ln();
+        Some((f64::from(x) + (f64::from(y) - f64::from(x)) * t).round() as i32)
+    }
+
+    fn interpolate(&mut self, floor: u8, ceiling: u8) -> Result<()> {
+        let mut slow = 0;
+        let (mut l, mut h) = self.untested(floor, ceiling);
+        while let Some(mid) = midpoint(l, h) {
+            let mut batch = Vec::with_capacity(3);
+            if let Some(q) = self.estimate(slow > 0) {
+                let q = q.clamp(l, h);
+                batch.push(q as u8);
+                if self.lookahead {
+                    batch.extend((q > l).then_some((q - 1) as u8));
+                    batch.extend((q < h).then_some((q + 1) as u8));
+                }
+            } else {
+                batch.push(mid);
+                if self.lookahead {
+                    batch.extend(midpoint(i32::from(mid) + 1, h));
+                    batch.extend(midpoint(l, i32::from(mid) - 1));
+                }
+            }
+            self.batch(&batch)?;
+            let previous = h - l + 1;
+            (l, h) = self.untested(floor, ceiling);
+            // 连续三轮排除不足四分之一，退回二分
+            if 4 * (h - l + 1) > 3 * previous {
+                slow += 1;
+            } else {
+                slow = 0;
+            }
+            if slow == 3 {
+                return self.bisect(floor, ceiling);
             }
         }
         Ok(())
@@ -321,6 +386,48 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_finds_the_boundary_without_duplicate_encodes() {
+        for parallel in [false, true] {
+            for cap in [0, 9, 10, 11, 127, 256, 257, 511, 512, 4095, 4096] {
+                let mut seen = Vec::new();
+                let r = fit_size(1, 12, cap, Order::Interpolate, parallel, |qs| {
+                    for &q in qs {
+                        assert!(!seen.contains(&q));
+                        seen.push(q);
+                    }
+                    Ok(qs.iter().map(|q| vec![0; 1 << q]).collect())
+                })
+                .unwrap();
+                let expected = (1..=12).rev().find(|&q| (1u64 << q) <= cap);
+                assert_eq!(found(&r), expected);
+                if cap == 256 {
+                    assert_eq!(
+                        seen,
+                        if parallel {
+                            vec![12, 6, 9, 3, 8, 7]
+                        } else {
+                            vec![12, 6, 8, 9]
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interpolation_falls_back_on_a_plateau() {
+        let r = fit_size(1, 95, 10, Order::Interpolate, false, |qs| {
+            Ok(qs
+                .iter()
+                .map(|&q| vec![0; if q < 90 { 10 } else { 1000 }])
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(found(&r), Some(89));
+        assert!(r.tries <= 10);
+    }
+
+    #[test]
     fn parallel_first_round_tries_three_candidates() {
         let r = fit_size(1, 80, 10_000, PARALLEL, false, single).unwrap();
         assert_eq!((found(&r), r.tries), (Some(80), 3));
@@ -343,9 +450,10 @@ mod tests {
     }
 
     #[test]
-    fn sequential_split_reachable_costs_one_extra_try() {
+    fn sequential_split_checks_lossy_ceiling_before_bisection() {
         let r = fit_size(1, 100, 555, SEQUENTIAL, false, single).unwrap();
-        assert_eq!((found(&r), r.tries), (Some(55), 9));
+        assert_eq!(&r.probes[..3], &[(100, 1000), (1, 10), (99, 990)]);
+        assert_eq!((found(&r), r.tries), (Some(55), 10));
         let r = fit_size(1, 100, 10_000, SEQUENTIAL, false, single).unwrap();
         assert_eq!((found(&r), r.tries), (Some(100), 1));
     }
@@ -397,12 +505,14 @@ mod tests {
         let r = fit_size(1, 100, 990, PARALLEL, false, single).unwrap();
         assert_eq!((found(&r), r.tries), (Some(99), 3));
         let r = fit_size(1, 100, 990, SEQUENTIAL, false, single).unwrap();
-        assert_eq!(found(&r), Some(99));
+        assert_eq!((found(&r), r.tries), (Some(99), 3));
+        let r = fit_size(99, 100, 990, SEQUENTIAL, false, single).unwrap();
+        assert_eq!((found(&r), r.tries), (Some(99), 2));
     }
 
     #[test]
     fn unreachable_returns_smallest() {
-        for order in [Order::Ceiling, PARALLEL, SEQUENTIAL] {
+        for order in [Order::Ceiling, Order::Interpolate, PARALLEL, SEQUENTIAL] {
             let r = fit_size(10, 95, 50, order, false, single).unwrap();
             match r.fit {
                 Fit::Unreachable { quality, data } => {
@@ -433,10 +543,12 @@ mod tests {
                 .map(|&q| vec![0; if q == 60 { 100 } else { usize::from(q) * 10 }])
                 .collect())
         };
-        let r = fit_size(1, 95, 450, Order::Ceiling, false, bumpy).unwrap();
-        match r.fit {
-            Fit::Found { data, .. } => assert!(data.len() <= 450),
-            Fit::Unreachable { .. } => panic!("应能满足"),
+        for order in [Order::Ceiling, Order::Interpolate] {
+            let r = fit_size(1, 95, 450, order, false, bumpy).unwrap();
+            match r.fit {
+                Fit::Found { data, .. } => assert!(data.len() <= 450),
+                Fit::Unreachable { .. } => panic!("应能满足"),
+            }
         }
     }
 
@@ -449,7 +561,7 @@ mod tests {
 
     #[test]
     fn climb_finds_higher_quality_that_fits() {
-        let (q, data, tries) = climb(40, linear(40), 95, 555, false, single).unwrap();
+        let (q, data, tries) = climb(40, linear(40), 95, 555, false, vec![], single).unwrap();
         assert_eq!((q, data.len()), (55, 550));
         // 倍增 41、43、47、55、71，再在 56..=70 二分 4 次
         assert_eq!(tries, 9);
@@ -457,11 +569,27 @@ mod tests {
 
     #[test]
     fn climb_stops_at_ceiling() {
-        let (q, _, tries) = climb(90, linear(90), 95, 10_000, false, single).unwrap();
+        let (q, _, tries) = climb(90, linear(90), 95, 10_000, false, vec![], single).unwrap();
         assert_eq!(q, 95);
         assert!(tries <= 3);
-        let (q, _, tries) = climb(95, linear(95), 95, 10_000, false, single).unwrap();
+        let (q, _, tries) = climb(95, linear(95), 95, 10_000, false, vec![], single).unwrap();
         assert_eq!((q, tries), (95, 0));
+    }
+
+    #[test]
+    fn climb_reuses_prepared_and_retested_finals() {
+        let mut ready = vec![(41, linear(41)), (43, linear(43))];
+        let hit = retest_top(47..=47, Some(40), 460, 1.0, &[(47, 470)], &mut ready, |q| {
+            Ok(linear(q))
+        })
+        .unwrap();
+        assert!(hit.is_none());
+        let (q, _, _) = climb(40, linear(40), 47, 460, true, ready, |qs| {
+            assert!(qs.iter().all(|q| ![41, 43, 47].contains(q)));
+            single(qs)
+        })
+        .unwrap();
+        assert_eq!(q, 46);
     }
 
     /// 仿调色板截图：定稿体积两头小、中间大
@@ -494,11 +622,11 @@ mod tests {
             panic!("按估算应判为达不到");
         };
         assert_eq!(quality, 1);
-        let (q, _, _) = climb(1, u_final(1), 99, cap, false, u_finals).unwrap();
+        let (q, _, _) = climb(1, u_final(1), 99, cap, false, vec![], u_finals).unwrap();
         assert_eq!(q, 3, "倍增在 q4 撞上高峰就停");
 
         let mut tries = 0;
-        let hit = retest_top(99..=100, Some(q), cap, 1.0, &r.probes, |q| {
+        let hit = retest_top(99..=100, Some(q), cap, 1.0, &r.probes, &mut vec![], |q| {
             tries += 1;
             Ok(u_final(q))
         })
@@ -510,7 +638,10 @@ mod tests {
     #[test]
     fn retest_prefers_lossless_when_it_fits() {
         let probes = [(100, 8_606), (99, 8_592)];
-        let hit = retest_top(99..=100, Some(99), 7_680, 1.0, &probes, |q| Ok(u_final(q))).unwrap();
+        let hit = retest_top(99..=100, Some(99), 7_680, 1.0, &probes, &mut vec![], |q| {
+            Ok(u_final(q))
+        })
+        .unwrap();
         assert_eq!(hit.map(|(q, _)| q), Some(100));
     }
 
@@ -523,6 +654,7 @@ mod tests {
             7_168,
             1.0,
             &probes,
+            &mut vec![],
             |_| -> Result<Vec<u8>> { panic!("估算远超上限，不该编码") },
         )
         .unwrap();
@@ -539,11 +671,15 @@ mod tests {
             7_168,
             1.0,
             &probes,
+            &mut vec![],
             |_| -> Result<Vec<u8>> { panic!("估算远超上限，不该编码") },
         )
         .unwrap();
         assert!(hit.is_none());
-        let hit = retest_top(99..=100, None, 7_168, 1.5, &probes, |q| Ok(u_final(q))).unwrap();
+        let hit = retest_top(99..=100, None, 7_168, 1.5, &probes, &mut vec![], |q| {
+            Ok(u_final(q))
+        })
+        .unwrap();
         assert_eq!(hit.map(|(q, _)| q), Some(99));
     }
 
@@ -551,7 +687,7 @@ mod tests {
     fn retest_borrows_estimate_for_untested_quality() {
         let probes = [(100, 8_606), (1, 8_146)];
         let mut tested = Vec::new();
-        let hit = retest_top(99..=100, None, 7_168, 1.0, &probes, |q| {
+        let hit = retest_top(99..=100, None, 7_168, 1.0, &probes, &mut vec![], |q| {
             tested.push(q);
             Ok(u_final(q))
         })
@@ -563,7 +699,10 @@ mod tests {
     #[test]
     fn retest_respects_candidates_and_above() {
         let probes = [(100, 7_000)];
-        let hit = retest_top(100..=100, None, 7_168, 1.0, &probes, |q| Ok(u_final(q))).unwrap();
+        let hit = retest_top(100..=100, None, 7_168, 1.0, &probes, &mut vec![], |q| {
+            Ok(u_final(q))
+        })
+        .unwrap();
         assert!(hit.is_none(), "只给了 q100 就不测 q99，q100 本身 7172 超限");
         let hit = retest_top(
             99..=100,
@@ -571,6 +710,7 @@ mod tests {
             10_000,
             1.0,
             &probes,
+            &mut vec![],
             |_| -> Result<Vec<u8>> { panic!("已经是最高质量，不该复测") },
         )
         .unwrap();
@@ -594,7 +734,7 @@ mod tests {
                         continue;
                     }
                     let [plain, ahead] = [false, true].map(|lookahead| {
-                        climb(start, data.clone(), 95, cap, lookahead, &encode).unwrap()
+                        climb(start, data.clone(), 95, cap, lookahead, vec![], &encode).unwrap()
                     });
                     assert_eq!(plain, ahead, "从 {start} 往上爬，上限 {cap}");
                 }
@@ -639,7 +779,7 @@ mod tests {
     fn climb_start_matches_the_first_round() {
         for (quality, hi) in [(40, 95), (93, 95), (94, 95), (95, 95)] {
             let mut rounds = Vec::new();
-            climb(quality, linear(quality), hi, 10_000, true, |qs| {
+            climb(quality, linear(quality), hi, 10_000, true, vec![], |qs| {
                 rounds.push(qs.to_vec());
                 single(qs)
             })

@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::cli::Cli;
-use crate::decode::InputFormat;
+use crate::decode::{InputFormat, Pixels};
 use crate::meta::Metadata;
 use jpeg::JpegJob;
 pub use png::Effort;
@@ -79,14 +79,14 @@ impl<'a> Encoder<'a> {
         cli: &Cli,
         width: u32,
         height: u32,
-        rgba: Vec<u8>,
+        pixels: Pixels,
         meta: Metadata<'a>,
     ) -> Self {
         match format {
             OutputFormat::Jpeg => Encoder::Jpeg(JpegJob::new(
                 width,
                 height,
-                rgba,
+                pixels,
                 cli.chroma,
                 cli.background,
                 meta,
@@ -94,12 +94,12 @@ impl<'a> Encoder<'a> {
             OutputFormat::Png => Encoder::Png(PngJob::new(
                 width,
                 height,
-                rgba,
+                pixels.into_rgba(),
                 cli.colors,
                 cli.dither.unwrap_or(1.0),
                 meta,
             )),
-            OutputFormat::Webp => Encoder::Webp(WebpJob::new(width, height, rgba, meta)),
+            OutputFormat::Webp => Encoder::Webp(WebpJob::new(width, height, pixels, meta)),
         }
     }
 
@@ -119,19 +119,10 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    /// 无损搜索时已压到定稿，放得进 `cap` 就不重压
-    pub fn refine(&self, quality: u8, searched: Vec<u8>, cap: u64) -> Result<Vec<u8>> {
+    pub fn refine(&self, quality: u8, searched: Vec<u8>) -> Result<Vec<u8>> {
         match self {
-            Encoder::Png(_) if quality >= 100 && searched.len() as u64 <= cap => Ok(searched),
-            Encoder::Png(job) => {
-                let refined = job.encode(quality, Effort::Final)?;
-                Ok(if refined.len() < searched.len() {
-                    refined
-                } else {
-                    searched
-                })
-            }
-            Encoder::Jpeg(_) | Encoder::Webp(_) => Ok(searched),
+            Encoder::Png(job) if quality < 100 => job.refine(quality, searched),
+            _ => Ok(searched),
         }
     }
 
@@ -157,8 +148,9 @@ fn is_opaque(rgba: &[u8]) -> bool {
     rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
 }
 
-fn is_gray(rgba: &[u8]) -> bool {
-    rgba.as_chunks::<4>()
+fn is_gray<const C: usize>(pixels: &[u8]) -> bool {
+    pixels
+        .as_chunks::<C>()
         .0
         .iter()
         .all(|p| p[0] == p[1] && p[1] == p[2])

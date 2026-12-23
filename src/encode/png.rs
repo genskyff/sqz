@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Result, anyhow};
 use flate2::Compression;
@@ -10,8 +10,7 @@ use rayon::prelude::*;
 use super::{icc_matches, is_gray, is_opaque};
 use crate::meta::Metadata;
 
-/// 有损图搜索时用快速档位估算体积，定稿再用最高档压并取更小者。
-/// 无损估算不准，搜索时就压到定稿，超过 `cap` 即停。
+/// 有损先估算再定稿，无损直接定稿，超限即停
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
     Search { cap: u64 },
@@ -22,10 +21,10 @@ pub enum Effort {
 const PROBE_LEVEL: u8 = 6;
 const BEST_LEVEL: u8 = 9;
 
-/// 压缩比到这个倍数，最高档还能小很多且压得快，总是再压一遍。经验值
+/// 高压缩比时值得再试最高档
 const COMPRESSIBLE_RATIO: usize = 16;
 
-/// 压缩比不到上面的倍数时，试探结果超出上限这么多倍就不再压。经验值
+/// 低压缩比且远超上限时跳过最高档
 const HOPELESS_MARGIN: f64 = 1.3;
 
 /// 超过 `limit` 字节就报错，让压缩中途停下
@@ -48,18 +47,23 @@ impl Write for Capped {
     }
 }
 
-fn zlib_within(data: &[u8], level: u8, limit: usize) -> Option<Vec<u8>> {
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+fn zlib_within(
+    level: u8,
+    limit: usize,
+    write: impl FnOnce(&mut ZlibEncoder<Capped>) -> io::Result<()>,
+) -> Option<Vec<u8>> {
     let sink = Capped {
         out: Vec::new(),
         limit,
     };
     let mut encoder = ZlibEncoder::new(sink, Compression::new(u32::from(level)));
-    encoder.write_all(data).ok()?;
+    write(&mut encoder).ok()?;
     Some(encoder.finish().ok()?.out)
 }
 
 fn zlib(data: &[u8], level: u8) -> Vec<u8> {
-    zlib_within(data, level, usize::MAX).expect("不设上限就不会中止")
+    zlib_within(level, usize::MAX, |w| w.write_all(data)).expect("不设上限就不会中止")
 }
 
 const COLOR_GRAY: u8 = 0;
@@ -68,12 +72,13 @@ const COLOR_INDEXED: u8 = 3;
 const COLOR_GRAY_ALPHA: u8 = 4;
 const COLOR_RGBA: u8 = 6;
 
-/// 搜索最后试的质量往往就是要定稿的，留着量化结果复用
-struct Quantized {
+/// 定稿复用滤波结果，最高档更小时才替换 IDAT
+struct Probe {
     quality: u8,
-    dither: f32,
-    palette: Vec<[u8; 4]>,
-    indices: Vec<u8>,
+    fits: bool,
+    filtered: Vec<u8>,
+    header_len: usize,
+    idat_len: usize,
 }
 
 pub struct PngJob<'a> {
@@ -81,9 +86,7 @@ pub struct PngJob<'a> {
     height: u32,
     rgba: Vec<u8>,
     quant_pixels: OnceLock<Vec<imagequant::RGBA>>,
-    last_quantized: Mutex<Option<Arc<Quantized>>>,
-    /// 定稿过的结果，按质量和抖动记：复测和往上爬会回到同一档
-    finals: Mutex<Vec<(u8, f32, Vec<u8>)>>,
+    best: Mutex<Option<Probe>>,
     meta: Metadata<'a>,
     max_colors: u32,
     dither: f32,
@@ -109,8 +112,7 @@ impl<'a> PngJob<'a> {
             height,
             rgba,
             quant_pixels: OnceLock::new(),
-            last_quantized: Mutex::new(None),
-            finals: Mutex::new(Vec::new()),
+            best: Mutex::new(None),
             meta,
             max_colors,
             dither,
@@ -123,57 +125,69 @@ impl<'a> PngJob<'a> {
 
     pub fn disable_dither(&mut self) {
         self.dither = 0.0;
+        *self.best.get_mut().unwrap() = None;
     }
 
     pub fn encode(&self, quality: u8, effort: Effort) -> Result<Vec<u8>> {
         if quality >= 100 {
             return Ok(self.lossless(effort));
         }
-        let Effort::Final = effort else {
-            return self.lossy(quality, None);
-        };
-        let finals = || self.finals.lock().unwrap_or_else(|e| e.into_inner());
-        let done = finals()
-            .iter()
-            .find(|(q, dither, _)| *q == quality && *dither == self.dither)
-            .map(|(_, _, png)| png.clone());
-        if let Some(png) = done {
-            return Ok(png);
+        let raster = self.quantize(quality)?;
+        let (filtered, trial) = compress(&raster);
+        let mut png = header(&raster, self.width, self.height, trial.len(), self.meta);
+        let header_len = png.len();
+        match effort {
+            Effort::Final => {
+                let idat = refine_idat(&filtered, trial, usize::MAX, raster.rows.len());
+                finish(&mut png, &idat);
+            }
+            Effort::Search { cap } => {
+                finish(&mut png, &trial);
+                let fits = png.len() as u64 <= cap;
+                let mut best = self.best.lock().unwrap();
+                // 并行试探完成顺序不定，按搜索规则保留一份
+                if best.as_ref().is_none_or(|p| {
+                    if fits {
+                        !p.fits || quality > p.quality
+                    } else {
+                        !p.fits && quality < p.quality
+                    }
+                }) {
+                    *best = Some(Probe {
+                        quality,
+                        fits,
+                        filtered,
+                        header_len,
+                        idat_len: trial.len(),
+                    });
+                }
+            }
         }
-        let png = self.lossy(quality, Some(usize::MAX))?;
-        finals().push((quality, self.dither, png.clone()));
         Ok(png)
     }
 
-    fn lossy(&self, quality: u8, best_within: Option<usize>) -> Result<Vec<u8>> {
-        // 抖动烧进了索引，缓存要连抖动一起匹配；用 Arc 带出锁，压缩时不占锁
-        let cached = {
-            let last = self
-                .last_quantized
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            last.as_ref()
-                .filter(|q| q.quality == quality && q.dither == self.dither)
-                .map(Arc::clone)
-        };
-        let quantized = match cached {
-            Some(quantized) => quantized,
-            None => {
-                let quantized = Arc::new(self.quantize(quality)?);
-                let mut last = self
-                    .last_quantized
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *last = Some(Arc::clone(&quantized));
-                quantized
+    pub fn refine(&self, quality: u8, mut searched: Vec<u8>) -> Result<Vec<u8>> {
+        let probe = self.best.lock().unwrap().take();
+        if let Some(p) = probe.filter(|p| p.quality == quality) {
+            if let Some(idat) =
+                zlib_within(BEST_LEVEL, p.idat_len - 1, |w| w.write_all(&p.filtered))
+            {
+                searched.truncate(p.header_len);
+                finish(&mut searched, &idat);
             }
-        };
-        let raster = Raster::indexed(&quantized.palette, &quantized.indices, self.width);
-        let idat = compress(&raster, best_within);
-        Ok(assemble(&raster, self.width, self.height, &idat, self.meta))
+            return Ok(searched);
+        }
+        // 体积非单调时，缓存的质量可能高于搜索结果
+        let refined = self.encode(quality, Effort::Final)?;
+        Ok(if refined.len() < searched.len() {
+            refined
+        } else {
+            searched
+        })
     }
 
-    fn quantize(&self, quality: u8) -> Result<Quantized> {
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
+    fn quantize(&self, quality: u8) -> Result<Raster> {
         let pixels = self.quant_pixels.get_or_init(|| {
             self.rgba
                 .as_chunks::<4>()
@@ -192,17 +206,14 @@ impl<'a> PngJob<'a> {
         let mut result = attr.quantize(&mut image).map_err(quant_err)?;
         result.set_dithering_level(self.dither).map_err(quant_err)?;
         let (palette, indices) = result.remapped(&mut image).map_err(quant_err)?;
-        Ok(Quantized {
-            quality,
-            dither: self.dither,
-            palette: palette.iter().map(|c| [c.r, c.g, c.b, c.a]).collect(),
-            indices,
-        })
+        let palette: Vec<_> = palette.iter().map(|c| [c.r, c.g, c.b, c.a]).collect();
+        Ok(Raster::indexed(&palette, &indices, self.width))
     }
 
     fn lossless(&self, effort: Effort) -> Vec<u8> {
         let opaque = is_opaque(&self.rgba);
-        let gray = self.meta.icc.is_none_or(|icc| icc_matches(icc, true)) && is_gray(&self.rgba);
+        let gray =
+            self.meta.icc.is_none_or(|icc| icc_matches(icc, true)) && is_gray::<4>(&self.rgba);
 
         let mut candidates = vec![Raster::truecolor(&self.rgba, self.width, gray, opaque)];
         if let Some((palette, indices)) = exact_palette(&self.rgba) {
@@ -215,12 +226,15 @@ impl<'a> PngJob<'a> {
         let (raster, idat) = candidates
             .into_par_iter()
             .map(|r| {
-                let idat = compress(&r, Some(best_within));
+                let (filtered, trial) = compress(&r);
+                let idat = refine_idat(&filtered, trial, best_within, r.rows.len());
                 (r, idat)
             })
             .min_by_key(|(_, idat)| idat.len())
             .expect("至少有一个候选");
-        assemble(&raster, self.width, self.height, &idat, self.meta)
+        let mut png = header(&raster, self.width, self.height, idat.len(), self.meta);
+        finish(&mut png, &idat);
+        png
     }
 }
 
@@ -361,42 +375,54 @@ const ALL_FILTERS: [Filter; 6] = [
 ];
 const INDEXED_FILTERS: [Filter; 2] = [Filter::Fixed(0), Filter::MinSum];
 
-/// 按试探档位挑最小的滤波策略；给了 `best_within` 再用最高档压一遍，
-/// 不超过这个字节数且更小才采用。
-fn compress(raster: &Raster, best_within: Option<usize>) -> Vec<u8> {
+/// 保留最小的 IDAT 和对应的滤波结果
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+fn compress(raster: &Raster) -> (Vec<u8>, Vec<u8>) {
     let filters: &[Filter] = if raster.color_type == COLOR_INDEXED || raster.bit_depth < 8 {
         &INDEXED_FILTERS
     } else {
         &ALL_FILTERS
     };
-    let (filtered, trial) = filters
+    let buffered = |filter| {
+        let mut out = Vec::with_capacity(raster.rows.len() + raster.rows.len() / raster.row_bytes);
+        apply_filter(raster, filter, &mut out).expect("写入 Vec 不会失败");
+        out
+    };
+    let (filter, filtered, trial) = filters
         .par_iter()
         .map(|&f| {
-            let filtered = apply_filter(raster, f);
-            let trial = zlib(&filtered, PROBE_LEVEL);
-            (filtered, trial)
+            // 固定滤波按需重算，MinSum 开销较大，保留结果
+            if raster.color_type != COLOR_INDEXED && matches!(f, Filter::Fixed(_)) {
+                let trial = zlib_within(PROBE_LEVEL, usize::MAX, |w| apply_filter(raster, f, w))
+                    .expect("不设上限就不会中止");
+                (f, None, trial)
+            } else {
+                let filtered = buffered(f);
+                let trial = zlib(&filtered, PROBE_LEVEL);
+                (f, Some(filtered), trial)
+            }
         })
-        .min_by_key(|(_, z)| z.len())
+        .min_by_key(|(_, _, z)| z.len())
         .expect("至少有一个滤波策略");
-    let Some(limit) = best_within else {
-        return trial;
-    };
-    let compressible = trial.len() * COMPRESSIBLE_RATIO <= raster.rows.len();
+    (filtered.unwrap_or_else(|| buffered(filter)), trial)
+}
+
+fn refine_idat(filtered: &[u8], trial: Vec<u8>, limit: usize, raw_len: usize) -> Vec<u8> {
+    let compressible = trial.len() * COMPRESSIBLE_RATIO <= raw_len;
     if !compressible && trial.len() as f64 > limit as f64 * HOPELESS_MARGIN {
         return trial;
     }
     let limit = limit.min(trial.len() - 1);
-    zlib_within(&filtered, BEST_LEVEL, limit).unwrap_or(trial)
+    zlib_within(BEST_LEVEL, limit, |w| w.write_all(filtered)).unwrap_or(trial)
 }
 
-fn apply_filter(raster: &Raster, filter: Filter) -> Vec<u8> {
+fn apply_filter(raster: &Raster, filter: Filter, out: &mut impl Write) -> io::Result<()> {
     let rb = raster.row_bytes;
     let bpp = raster.filter_bpp;
     let height = raster.rows.len() / rb;
     let zero = vec![0u8; rb];
-    let mut scratch = vec![0u8; rb];
-    let mut best = vec![0u8; rb];
-    let mut out = Vec::with_capacity((rb + 1) * height);
+    let mut scratch = vec![0u8; rb + 1];
+    let mut best = vec![0u8; rb + 1];
     for y in 0..height {
         let row = &raster.rows[y * rb..(y + 1) * rb];
         let prev = if y == 0 {
@@ -406,31 +432,29 @@ fn apply_filter(raster: &Raster, filter: Filter) -> Vec<u8> {
         };
         match filter {
             Filter::Fixed(t) => {
-                filter_row(t, row, prev, bpp, &mut scratch);
-                out.push(t);
-                out.extend_from_slice(&scratch);
+                scratch[0] = t;
+                filter_row(t, row, prev, bpp, &mut scratch[1..]);
+                out.write_all(&scratch)?;
             }
             Filter::MinSum => {
-                let mut best_type = 0;
                 let mut best_score = u64::MAX;
                 for t in 0..5 {
-                    filter_row(t, row, prev, bpp, &mut scratch);
-                    let score = scratch
+                    filter_row(t, row, prev, bpp, &mut scratch[1..]);
+                    let score = scratch[1..]
                         .iter()
                         .map(|&b| u64::from((b as i8).unsigned_abs()))
                         .sum();
                     if score < best_score {
                         best_score = score;
-                        best_type = t;
+                        scratch[0] = t;
                         std::mem::swap(&mut best, &mut scratch);
                     }
                 }
-                out.push(best_type);
-                out.extend_from_slice(&best);
+                out.write_all(&best)?;
             }
         }
     }
-    out
+    Ok(())
 }
 
 fn filter_row(t: u8, row: &[u8], prev: &[u8], bpp: usize, out: &mut [u8]) {
@@ -477,8 +501,8 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn assemble(raster: &Raster, width: u32, height: u32, idat: &[u8], meta: Metadata) -> Vec<u8> {
-    let mut out = Vec::with_capacity(idat.len() + raster.plte.len() + 1024);
+fn header(raster: &Raster, width: u32, height: u32, idat_len: usize, meta: Metadata) -> Vec<u8> {
+    let mut out = Vec::with_capacity(idat_len + raster.plte.len() + 1024);
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
     let mut ihdr = Vec::with_capacity(13);
@@ -510,9 +534,12 @@ fn assemble(raster: &Raster, width: u32, height: u32, idat: &[u8], meta: Metadat
     if !raster.trns.is_empty() {
         write_chunk(&mut out, b"tRNS", &raster.trns);
     }
-    write_chunk(&mut out, b"IDAT", idat);
-    write_chunk(&mut out, b"IEND", &[]);
     out
+}
+
+fn finish(out: &mut Vec<u8>, idat: &[u8]) {
+    write_chunk(out, b"IDAT", idat);
+    write_chunk(out, b"IEND", &[]);
 }
 
 fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -551,7 +578,7 @@ mod tests {
         let job = PngJob::new(37, 23, src.clone(), 256, 1.0, Metadata::default());
         for effort in [Effort::Search { cap: u64::MAX }, Effort::Final] {
             let png = job.encode(100, effort).unwrap();
-            assert_eq!(decode(&png).unwrap().rgba, src);
+            assert_eq!(decode(&png, 1).unwrap().pixels.into_rgba(), src);
         }
     }
 
@@ -563,7 +590,7 @@ mod tests {
         let png = PngJob::new(13, 5, src.clone(), 256, 1.0, Metadata::default())
             .encode(100, Effort::Final)
             .unwrap();
-        assert_eq!(decode(&png).unwrap().rgba, src);
+        assert_eq!(decode(&png, 1).unwrap().pixels.into_rgba(), src);
     }
 
     /// 随机色块平铺：试探档位比最高档大四成以上
@@ -603,18 +630,33 @@ mod tests {
         let png = PngJob::new(64, 64, src, 16, 0.0, Metadata::default())
             .encode(80, Effort::Final)
             .unwrap();
-        let out = decode(&png).unwrap();
-        let distinct: std::collections::HashSet<_> = out.rgba.as_chunks::<4>().0.iter().collect();
+        let rgba = decode(&png, 1).unwrap().pixels.into_rgba();
+        let distinct: std::collections::HashSet<_> = rgba.as_chunks::<4>().0.iter().collect();
         assert!(distinct.len() <= 16);
+    }
+
+    #[test]
+    fn refine_keeps_the_winning_filter_when_a_lower_quality_finishes_last() {
+        let src = gradient(128, 96);
+        let job = PngJob::new(128, 96, src, 256, 1.0, Metadata::default());
+        let probe = Effort::Search { cap: u64::MAX };
+        let winner = job.encode(80, probe).unwrap();
+        job.encode(30, probe).unwrap();
+        assert_eq!(job.best.lock().unwrap().as_ref().unwrap().quality, 80);
+        let refined = job.refine(80, winner).unwrap();
+        assert_eq!(refined, job.encode(80, Effort::Final).unwrap());
+        decode(&refined, 1).unwrap();
     }
 
     #[test]
     fn dither_off_recomputes_quantization() {
         let src = gradient(64, 64);
         let mut job = PngJob::new(64, 64, src.clone(), 256, 1.0, Metadata::default());
-        job.encode(50, Effort::Final).unwrap();
+        let probe = Effort::Search { cap: u64::MAX };
+        job.encode(50, probe).unwrap();
         job.disable_dither();
-        let after = job.encode(50, Effort::Final).unwrap();
+        let searched = job.encode(50, probe).unwrap();
+        let after = job.refine(50, searched).unwrap();
         let fresh = PngJob::new(64, 64, src, 256, 0.0, Metadata::default())
             .encode(50, Effort::Final)
             .unwrap();
@@ -631,7 +673,7 @@ mod tests {
         let job = PngJob::new(8, 4, gradient(8, 4), 256, 1.0, meta);
         for quality in [100, 50] {
             // 读回时转了方向，说明 EXIF 写进去了
-            let out = decode(&job.encode(quality, Effort::Final).unwrap()).unwrap();
+            let out = decode(&job.encode(quality, Effort::Final).unwrap(), 1).unwrap();
             assert_eq!((out.width, out.height), (4, 8));
             assert!(out.exif.is_some());
             assert!(out.xmp.is_some());

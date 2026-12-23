@@ -1,11 +1,11 @@
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::{fs, iter};
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 
 use crate::cli::Cli;
-use crate::decode;
+use crate::decode::{self, InputFormat};
 use crate::encode::{Effort, Encoder, OutputFormat};
 use crate::meta::Metadata;
 use crate::plan::{Plan, same_file};
@@ -32,7 +32,7 @@ fn encode_all(
 pub fn process(cli: &Cli, input: &Path, plan: &Plan, report: &mut Report) -> Result<()> {
     let original = fs::read(input).context("读取失败")?;
     report.input_bytes = Some(original.len() as u64);
-    let mut decoded = decode::decode(&original)?;
+    let mut decoded = decode::decode(&original, cli.inputs.len())?;
     (report.input_width, report.input_height) = (Some(decoded.width), Some(decoded.height));
     let resized = cli
         .max_edge
@@ -50,7 +50,7 @@ pub fn process(cli: &Cli, input: &Path, plan: &Plan, report: &mut Report) -> Res
         exif: decoded.exif.as_deref().filter(|_| !strip_exif),
         xmp: decoded.xmp.as_deref().filter(|_| !strip_xmp),
     };
-    let mut encoder = Encoder::new(plan.format, cli, width, height, decoded.rgba, meta);
+    let mut encoder = Encoder::new(plan.format, cli, width, height, decoded.pixels, meta);
 
     let (mut data, mut status) = match cli.max_size {
         None if cli.convert_only => {
@@ -65,7 +65,7 @@ pub fn process(cli: &Cli, input: &Path, plan: &Plan, report: &mut Report) -> Res
         }
         Some(cap) => {
             let pixels = u64::from(width) * u64::from(height);
-            fit_to_cap(cli, plan.format, &mut encoder, pixels, cap, report)?
+            fit_to_cap(cli, plan, &mut encoder, pixels, cap, report)?
         }
     };
     if report.quality.is_some_and(|q| q < 100) {
@@ -99,12 +99,13 @@ pub fn process(cli: &Cli, input: &Path, plan: &Plan, report: &mut Report) -> Res
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn fit_to_cap(
     cli: &Cli,
-    format: OutputFormat,
+    plan: &Plan,
     encoder: &mut Encoder,
     pixels: u64,
     cap: u64,
     report: &mut Report,
 ) -> Result<(Vec<u8>, Status)> {
+    let format = plan.format;
     let ceiling = cli.quality.unwrap_or(format.size_mode_ceiling());
     // 下限高于上限的话，显式给的低 -q 会被默认下限顶掉
     let min_quality = cli
@@ -114,12 +115,24 @@ fn fit_to_cap(
     let is_png = matches!(format, OutputFormat::Png);
     // PNG 的 q100 是无损，和有损区间是两条体积曲线
     let split = is_png && ceiling >= 100;
-    // 并行试探各占一份编码内存；多文件时线程已被占满，大图内存吃紧，都逐个试
+    // 多文件或大图时串行试探，限制内存占用
     let parallel =
         cli.inputs.len() == 1 && pixels <= 16_000_000 && rayon::current_num_threads() >= 3;
-    let probe = Effort::Search { cap };
-    let order = if split {
-        Order::SplitCeiling { parallel }
+    // 仅允许无损时，超限也要报告实际体积
+    let probe = if split && min_quality == 100 {
+        Effort::Final
+    } else {
+        Effort::Search { cap }
+    };
+    let order = if !is_png {
+        Order::Interpolate
+    } else if split {
+        // 原 PNG 未超限时先试无损，避免额外量化
+        let loose = plan.input_format == InputFormat::Png
+            && report.input_bytes.is_some_and(|size| size <= cap);
+        Order::SplitCeiling {
+            parallel: parallel && !loose,
+        }
     } else {
         Order::Ceiling
     };
@@ -161,16 +174,16 @@ fn fit_to_cap(
     // 搜索时的估算偏大，是否达标以定稿为准
     let searched_len = searched.len();
     let hi = search_ceiling.min(99);
-    if parallel && is_png && found {
-        // 定稿和往上爬的头两步一起编码；PNG 编码器记着结果，后面直接取用
-        let ahead: Vec<u8> = iter::once(quality)
-            .chain(climb_start(quality, hi))
-            .collect();
-        if ahead.len() > 1 {
-            encode_all(encoder, &ahead, Effort::Final, parallel)?;
-        }
-    }
-    let mut data = encoder.refine(quality, searched, cap)?;
+    let refine = || encoder.refine(quality, searched);
+    let (mut data, mut ready) = if parallel && is_png && found && quality < hi {
+        // 复测和爬升共用预先编码的结果
+        let ahead = climb_start(quality, hi);
+        let (data, batch) =
+            rayon::join(refine, || encode_all(encoder, &ahead, Effort::Final, true));
+        (data?, ahead.into_iter().zip(batch?).collect())
+    } else {
+        (refine()?, Vec::new())
+    };
     let mut fits = data.len() as u64 <= cap;
     // JPEG、WebP 的估算就是定稿体积，不必复测
     let mut top = None;
@@ -186,6 +199,7 @@ fn fit_to_cap(
             cap,
             gap,
             &probes,
+            &mut ready,
             |q| {
                 retests += 1;
                 encoder.encode(q, Effort::Final)
@@ -200,7 +214,7 @@ fn fit_to_cap(
         }
         // 定稿比估算小，更高的质量也可能放得下
         None if fits && data.len() < searched_len => {
-            let (q, d, tries) = climb(quality, data, hi, cap, parallel, |qs| {
+            let (q, d, tries) = climb(quality, data, hi, cap, parallel, ready, |qs| {
                 encode_all(encoder, qs, Effort::Final, parallel)
             })?;
             (quality, data) = (q, d);
@@ -268,9 +282,16 @@ mod tests {
             })
             .collect();
         let cli = Cli::try_parse_from(["sqz", "x"]).unwrap();
-        Encoder::new(format, &cli, width, height, rgba, Metadata::default())
-            .encode(quality, Effort::Final)
-            .unwrap()
+        Encoder::new(
+            format,
+            &cli,
+            width,
+            height,
+            decode::Pixels::Rgba(rgba),
+            Metadata::default(),
+        )
+        .encode(quality, Effort::Final)
+        .unwrap()
     }
 
     /// 在各自的临时目录里处理 `input`，返回报告和写出的文件
@@ -301,6 +322,18 @@ mod tests {
     }
 
     #[test]
+    fn png_already_within_cap_only_tries_lossless() {
+        let input = noise(OutputFormat::Png, 96, 64, 100);
+        let (report, output) = run(
+            "lossless-first",
+            &input,
+            &["-s", &input.len().to_string(), "--allow-larger"],
+        );
+        assert_eq!((report.quality, report.tries), (Some(100), 1));
+        assert_eq!(output, input);
+    }
+
+    #[test]
     fn max_edge_shrinks_before_fitting_max_size() {
         let input = noise(OutputFormat::Png, 96, 64, 100);
         let (full, _) = run("edge-size", &input, &["-f", "webp", "-s", "3000"]);
@@ -312,7 +345,7 @@ mod tests {
         assert_eq!(report.status, Status::Ok);
         assert_eq!(sizes(&report), [Some((96, 64)), Some((72, 48))]);
         assert!(output.len() <= 3000);
-        let decoded = decode::decode(&output).unwrap();
+        let decoded = decode::decode(&output, 1).unwrap();
         assert_eq!((decoded.width, decoded.height), (72, 48));
         // 缩小后仍要搜索才放得下，但像素少了，同样的上限下质量更高
         assert!(report.tries > 1);
@@ -336,7 +369,7 @@ mod tests {
             assert_eq!(report.status, Status::Ok, "{name}");
             assert_eq!(sizes(&report), [Some(input), Some(output)], "{name}");
             assert!(data.len() <= 10_000, "{name}");
-            let decoded = decode::decode(&data).unwrap();
+            let decoded = decode::decode(&data, 1).unwrap();
             assert_eq!((decoded.width, decoded.height), output, "{name}");
             // 只有 HEIC 样张带 EXIF，要跟到输出里
             assert_eq!(decoded.exif.is_some(), name == "sample.heic", "{name}");
@@ -358,7 +391,7 @@ mod tests {
         assert!(output.len() >= input.len());
         assert_eq!(report.status, Status::Ok);
         assert_eq!(sizes(&report), [Some((64, 48)), Some((60, 45))]);
-        let decoded = decode::decode(&output).unwrap();
+        let decoded = decode::decode(&output, 1).unwrap();
         assert_eq!((decoded.width, decoded.height), (60, 45));
     }
 }
