@@ -28,6 +28,7 @@ hotpath = ["dep:hotpath", "hotpath/hotpath"]
 [profile.release]
 debug = "line-tables-only"
 strip = "debuginfo"
+trim-paths = "object"
 lto = "thin"
 codegen-units = 1
 panic = "abort"
