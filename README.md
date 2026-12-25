@@ -4,7 +4,7 @@
 
 ## 安装
 
-Windows x64 可从 [Releases](../../releases) 下载 `sqz.exe` 放入 `PATH`，也可用 Cargo 安装。
+Windows x64 可从 [Releases](../../releases) 下载 zip，解压出 `sqz.exe` 放入 `PATH`，也可用 Cargo 安装。
 
 ```shell
 cargo install --git https://github.com/genskyff/sqz
