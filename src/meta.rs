@@ -200,13 +200,7 @@ fn value_range(xml: &str, name: &str, from: usize) -> Option<Range<usize>> {
     xml[from..].match_indices(name).find_map(|(at, _)| {
         let (before, after) = (&xml[..from + at], from + at + name.len());
         let (start, close) = match &xml.as_bytes()[after..] {
-            [b'>', ..]
-                if before
-                    .strip_suffix('<')
-                    .is_some_and(|b| !b.ends_with(in_name)) =>
-            {
-                (after + 1, '<')
-            }
+            [b'>', ..] if before.ends_with('<') => (after + 1, '<'),
             [b'=', quote @ (b'"' | b'\''), ..] if !before.ends_with(in_name) => {
                 (after + 2, char::from(*quote))
             }
@@ -423,7 +417,7 @@ mod tests {
         let xmp = concat!(
             r#"<rdf:Description tiff:Orientation="6" exif:PixelXDimension='5712'"#,
             r#" xtiff:Orientation="6">"#,
-            "<exif:PixelYDimension>4284</exif:PixelYDimension>",
+            "text<exif:PixelYDimension>4284</exif:PixelYDimension>",
             "<stDim:w>5712</stDim:w></rdf:Description>\0\0",
         );
         let out = xmp_for_output(xmp.as_bytes(), 4284, 5712, Reorientation::from_exif(6)).unwrap();
@@ -432,7 +426,7 @@ mod tests {
             concat!(
                 r#"<rdf:Description tiff:Orientation="1" exif:PixelXDimension='4284'"#,
                 r#" xtiff:Orientation="6">"#,
-                "<exif:PixelYDimension>5712</exif:PixelYDimension>",
+                "text<exif:PixelYDimension>5712</exif:PixelYDimension>",
                 "<stDim:w>5712</stDim:w></rdf:Description>",
             )
         );
