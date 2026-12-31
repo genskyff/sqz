@@ -157,12 +157,12 @@ fn parse_size(s: &str) -> Result<u64, String> {
 
 fn parse_color(s: &str) -> Result<[u8; 3], String> {
     let hex = s.trim().trim_start_matches('#');
-    let err = || format!("invalid color {s:?}, expected 6 hex digits such as ffffff");
-    if hex.len() != 6 {
-        return Err(err());
+    match u32::from_str_radix(hex, 16).map(u32::to_be_bytes) {
+        Ok([_, r, g, b]) if hex.len() == 6 => Ok([r, g, b]),
+        _ => Err(format!(
+            "invalid color {s:?}, expected 6 hex digits such as ffffff"
+        )),
     }
-    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| err());
-    Ok([channel(0)?, channel(2)?, channel(4)?])
 }
 
 fn parse_unit(s: &str) -> Result<f32, String> {
@@ -197,7 +197,9 @@ mod tests {
     #[test]
     fn colors() {
         assert_eq!(parse_color("#FF8000"), Ok([255, 128, 0]));
-        assert!(parse_color("fff").is_err());
+        for color in ["fff", "ff80000", "gg8000", "aé1bc"] {
+            assert!(parse_color(color).is_err(), "{color}");
+        }
     }
 
     #[test]
