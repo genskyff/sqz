@@ -4,17 +4,22 @@ use std::ops::Range;
 use image::metadata::Orientation;
 
 /// Metadata adjusted to the output, with EXIF as bare TIFF and XMP as XML
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Metadata<'a> {
-    pub icc: Option<&'a [u8]>,
-    pub exif: Option<&'a [u8]>,
-    pub xmp: Option<&'a [u8]>,
+#[derive(Debug, Default)]
+pub struct Metadata {
+    pub icc: Option<Vec<u8>>,
+    pub exif: Option<Vec<u8>>,
+    pub xmp: Option<Vec<u8>>,
 }
 
-/// Strips the JPEG-style `Exif\0\0` prefix and rejects anything but TIFF
-pub fn tiff_exif(raw: &[u8]) -> Option<&[u8]> {
+fn tiff_exif(raw: &[u8]) -> Option<&[u8]> {
     let tiff = raw.strip_prefix(b"Exif\0\0").unwrap_or(raw);
     (tiff.starts_with(b"II*\0") || tiff.starts_with(b"MM\0*")).then_some(tiff)
+}
+
+pub fn exif_orientation(raw: Option<&[u8]>) -> Orientation {
+    raw.and_then(tiff_exif)
+        .and_then(Orientation::from_exif_chunk)
+        .unwrap_or(Orientation::NoTransforms)
 }
 
 /// Sets the output size and resets the orientation, or viewers would rotate upright pixels again
@@ -35,38 +40,26 @@ pub struct Reorientation {
 
 impl Reorientation {
     pub fn from_exif(value: u8) -> Self {
-        let (transpose, flip_x, flip_y) = match value {
-            2 => (false, true, false),
-            3 => (false, true, true),
-            4 => (false, false, true),
-            5 => (true, false, false),
-            6 => (true, true, false),
-            7 => (true, true, true),
-            8 => (true, false, true),
-            _ => (false, false, false),
-        };
         Self {
-            transpose,
-            flip_x,
-            flip_y,
+            transpose: matches!(value, 5..=8),
+            flip_x: matches!(value, 2 | 3 | 6 | 7),
+            flip_y: matches!(value, 3 | 4 | 7 | 8),
         }
     }
 
-    pub fn then(self, next: Self) -> Self {
-        let (flip_x, flip_y) = if next.transpose {
-            (self.flip_y, self.flip_x)
-        } else {
-            (self.flip_x, self.flip_y)
-        };
+    pub fn then(mut self, next: Self) -> Self {
+        if next.transpose {
+            std::mem::swap(&mut self.flip_x, &mut self.flip_y);
+        }
         Self {
             transpose: self.transpose ^ next.transpose,
-            flip_x: flip_x ^ next.flip_x,
-            flip_y: flip_y ^ next.flip_y,
+            flip_x: self.flip_x ^ next.flip_x,
+            flip_y: self.flip_y ^ next.flip_y,
         }
     }
 }
 
-/// Like [`exif_for_output`], and moves MWG regions by `regions`; rejects anything but UTF-8
+/// Like [`exif_for_output`], and moves MWG regions by `regions`
 pub fn xmp_for_output(
     raw: &[u8],
     width: u32,
@@ -89,78 +82,63 @@ pub fn xmp_for_output(
     }
     // MWG regions refer to the image before its EXIF orientation is applied
     if regions != Reorientation::default() {
-        let stored = if regions.transpose {
-            (height, width)
-        } else {
-            (width, height)
-        };
-        for range in element_ranges(&xml, "mwg-rs:Area").into_iter().rev() {
-            if let Some(area) = reorient_area(&xml[range.clone()], regions, stored) {
-                xml.replace_range(range, &area);
-            }
-        }
+        edit_elements(&mut xml, "mwg-rs:Area", |area| {
+            reorient_area(area, regions, (width, height));
+        });
     }
-    for range in element_ranges(&xml, "mwg-rs:AppliedToDimensions")
-        .into_iter()
-        .rev()
-    {
-        let mut dims = xml[range.clone()].to_owned();
-        let pixel = value(&dims, "stDim:unit").is_none_or(|unit| unit == "pixel");
+    edit_elements(&mut xml, "mwg-rs:AppliedToDimensions", |dims| {
+        let pixel = value(dims, "stDim:unit").is_none_or(|unit| unit == "pixel");
         // Swapped sizes without a rotation mean that the regions are stale; do not hide that
         let stale = regions == Reorientation::default()
-            && value(&dims, "stDim:w")
-                .zip(value(&dims, "stDim:h"))
+            && value(dims, "stDim:w")
+                .zip(value(dims, "stDim:h"))
                 .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
                 .is_some_and(|(w, h)| (w > h && width < height) || (w < h && width > height));
         if pixel && !stale {
-            set_values(&mut dims, "stDim:w", &width.to_string());
-            set_values(&mut dims, "stDim:h", &height.to_string());
-            xml.replace_range(range, &dims);
+            set_values(dims, "stDim:w", &width.to_string());
+            set_values(dims, "stDim:h", &height.to_string());
         }
-    }
+    });
     Some(xml.into_bytes())
 }
 
-/// None for unknown units; a circle keeps its diameter, which is relative to the short edge
+/// None if it stays as it is; a circle keeps its diameter, which is relative to the short edge
 fn reorient_area(
-    area: &str,
+    area: &mut String,
     turn: Reorientation,
-    (stored_w, stored_h): (u32, u32),
-) -> Option<String> {
-    // The spec only has normalized, but some software writes pixels of the stored size
-    let (mut extent_x, mut extent_y) = match value(area, "stArea:unit") {
+    (width, height): (u32, u32),
+) -> Option<()> {
+    // The spec only has normalized, but some software writes pixels
+    let (extent_x, extent_y) = match value(area, "stArea:unit") {
         None | Some("normalized") => (1.0, 1.0),
-        Some("pixel") => (f64::from(stored_w), f64::from(stored_h)),
+        Some("pixel") => (f64::from(width), f64::from(height)),
         Some(_) => return None,
     };
-    let mut x = value(area, "stArea:x")?.to_owned();
-    let mut y = value(area, "stArea:y")?.to_owned();
-    let mut w = value(area, "stArea:w").map(str::to_owned);
-    let mut h = value(area, "stArea:h").map(str::to_owned);
+    let field = |name| value(area, name).map(str::to_owned);
+    let (mut x, mut y) = (field("stArea:x")?, field("stArea:y")?);
+    let (mut w, mut h) = (field("stArea:w"), field("stArea:h"));
     if turn.transpose {
         std::mem::swap(&mut x, &mut y);
         std::mem::swap(&mut w, &mut h);
-        std::mem::swap(&mut extent_x, &mut extent_y);
     }
-    let mirror = |v: &str, extent: f64| -> Option<String> {
-        Some(coordinate(extent - v.parse::<f64>().ok()?))
-    };
+    let mirror = |v: &str, extent: f64| Some(coordinate(extent - v.parse::<f64>().ok()?));
     if turn.flip_x {
         x = mirror(&x, extent_x)?;
     }
     if turn.flip_y {
         y = mirror(&y, extent_y)?;
     }
-    let mut area = area.to_owned();
-    set_values(&mut area, "stArea:x", &x);
-    set_values(&mut area, "stArea:y", &y);
-    if let Some(w) = w {
-        set_values(&mut area, "stArea:w", &w);
+    for (name, value) in [
+        ("stArea:x", Some(x)),
+        ("stArea:y", Some(y)),
+        ("stArea:w", w),
+        ("stArea:h", h),
+    ] {
+        if let Some(value) = value {
+            set_values(area, name, &value);
+        }
     }
-    if let Some(h) = h {
-        set_values(&mut area, "stArea:h", &h);
-    }
-    Some(area)
+    Some(())
 }
 
 /// 6 decimals of a normalized coordinate are far less than a pixel
@@ -173,26 +151,23 @@ fn coordinate(v: f64) -> String {
 pub fn xmp_for_resized(xmp: &[u8], width: u32, height: u32, scale: f64) -> Option<Vec<u8>> {
     let resized = xmp_for_output(xmp, width, height, Reorientation::default())?;
     let mut xml = String::from_utf8(resized).ok()?;
-    for range in element_ranges(&xml, "mwg-rs:Area").into_iter().rev() {
-        let mut area = xml[range.clone()].to_owned();
-        if value(&area, "stArea:unit") != Some("pixel") {
-            continue;
+    edit_elements(&mut xml, "mwg-rs:Area", |area| {
+        if value(area, "stArea:unit") != Some("pixel") {
+            return;
         }
         for name in ["stArea:x", "stArea:y", "stArea:w", "stArea:h", "stArea:d"] {
-            if let Some(v) = value(&area, name).and_then(|v| v.parse::<f64>().ok()) {
-                set_values(&mut area, name, &coordinate(v * scale));
+            if let Some(v) = value(area, name).and_then(|v| v.parse::<f64>().ok()) {
+                set_values(area, name, &coordinate(v * scale));
             }
         }
-        xml.replace_range(range, &area);
-    }
+    });
     Some(xml.into_bytes())
 }
 
-/// The range of each `<name ...>` element, through `/>` or `</name>`
-fn element_ranges(xml: &str, name: &str) -> Vec<Range<usize>> {
+/// Applies `edit` to each `<name ...>` element, through `/>` or `</name>`
+fn edit_elements(xml: &mut String, name: &str, edit: impl Fn(&mut String)) {
     let open = format!("<{name}");
     let close = format!("</{name}>");
-    let mut ranges = Vec::new();
     let mut from = 0;
     while let Some(found) = xml[from..].find(&open) {
         let start = from + found;
@@ -212,35 +187,33 @@ fn element_ranges(xml: &str, name: &str) -> Vec<Range<usize>> {
             };
             tag_end + i + close.len()
         };
-        ranges.push(start..end);
-        from = end;
+        let mut element = xml[start..end].to_owned();
+        edit(&mut element);
+        xml.replace_range(start..end, &element);
+        from = start + element.len();
     }
-    ranges
 }
 
 /// Finds `name="v"`, `name='v'` or `<name>v</name>`, but not at the end of a longer name
 fn value_range(xml: &str, name: &str, from: usize) -> Option<Range<usize>> {
-    let forms = [
-        (format!("{name}=\""), '"'),
-        (format!("{name}='"), '\''),
-        (format!("<{name}>"), '<'),
-    ];
-    forms
-        .iter()
-        .filter_map(|(open, close)| {
-            let mut at = from;
-            loop {
-                let start = at + xml[at..].find(open.as_str())?;
-                let value = start + open.len();
-                at = value;
-                let prev = xml[..start].chars().next_back();
-                if prev.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')) {
-                    continue;
-                }
-                return Some(value..value + xml[value..].find(*close)?);
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':');
+    xml[from..].match_indices(name).find_map(|(at, _)| {
+        let (before, after) = (&xml[..from + at], from + at + name.len());
+        let (start, close) = match &xml.as_bytes()[after..] {
+            [b'>', ..]
+                if before
+                    .strip_suffix('<')
+                    .is_some_and(|b| !b.ends_with(in_name)) =>
+            {
+                (after + 1, '<')
             }
-        })
-        .min_by_key(|range| range.start)
+            [b'=', quote @ (b'"' | b'\''), ..] if !before.ends_with(in_name) => {
+                (after + 2, char::from(*quote))
+            }
+            _ => return None,
+        };
+        Some(start..start + xml[start..].find(close)?)
+    })
 }
 
 fn value<'x>(xml: &'x str, name: &str) -> Option<&'x str> {
@@ -294,40 +267,28 @@ struct Tiff<'a> {
 }
 
 impl Tiff<'_> {
+    /// Bytes in big-endian order, whatever the file uses
+    fn read<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
+        let mut bytes = *self.data.get(at..)?.first_chunk()?;
+        if !self.big_endian {
+            bytes.reverse();
+        }
+        Some(bytes)
+    }
+
+    fn write<const N: usize>(&mut self, at: usize, mut bytes: [u8; N]) {
+        if !self.big_endian {
+            bytes.reverse();
+        }
+        self.data[at..at + N].copy_from_slice(&bytes);
+    }
+
     fn u16(&self, at: usize) -> Option<u16> {
-        let bytes = self.data.get(at..at.checked_add(2)?)?.try_into().ok()?;
-        Some(if self.big_endian {
-            u16::from_be_bytes(bytes)
-        } else {
-            u16::from_le_bytes(bytes)
-        })
+        self.read(at).map(u16::from_be_bytes)
     }
 
     fn u32(&self, at: usize) -> Option<u32> {
-        let bytes = self.data.get(at..at.checked_add(4)?)?.try_into().ok()?;
-        Some(if self.big_endian {
-            u32::from_be_bytes(bytes)
-        } else {
-            u32::from_le_bytes(bytes)
-        })
-    }
-
-    fn put_u16(&mut self, at: usize, value: u16) {
-        let bytes = if self.big_endian {
-            value.to_be_bytes()
-        } else {
-            value.to_le_bytes()
-        };
-        self.data[at..at + 2].copy_from_slice(&bytes);
-    }
-
-    fn put_u32(&mut self, at: usize, value: u32) {
-        let bytes = if self.big_endian {
-            value.to_be_bytes()
-        } else {
-            value.to_le_bytes()
-        };
-        self.data[at..at + 4].copy_from_slice(&bytes);
+        self.read(at).map(u32::from_be_bytes)
     }
 
     /// Offsets of the 12-byte entries, or none if the table is out of bounds
@@ -348,28 +309,22 @@ impl Tiff<'_> {
         }
         match (self.u16(entry + 2), u16::try_from(value)) {
             (Some(SHORT), Ok(short)) => {
-                self.put_u16(entry + 8, short);
-                self.put_u16(entry + 10, 0);
+                self.write(entry + 8, short.to_be_bytes());
+                self.write(entry + 10, [0; 2]);
             }
             (Some(SHORT | LONG), _) => {
-                self.put_u16(entry + 2, LONG);
-                self.put_u32(entry + 8, value);
+                self.write(entry + 2, LONG.to_be_bytes());
+                self.write(entry + 8, value.to_be_bytes());
             }
             _ => {}
         }
     }
 }
 
-/// Little-endian TIFF with nothing but Orientation=6, 90° clockwise
-#[cfg(test)]
-pub const ROTATED_TIFF: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
-
-#[cfg(test)]
-pub const ROTATED_XMP: &[u8] = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="6"/></rdf:RDF></x:xmpmeta>"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::ROTATED_TIFF;
 
     #[test]
     fn exif_for_output_resets_orientation_and_strips_prefix() {

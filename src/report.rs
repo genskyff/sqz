@@ -6,17 +6,18 @@ use crate::encode::OutputFormat;
 
 pub const PNG_JPEG_HINT: &str = "for photos try -f jpg";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Ok,
     KeptOriginal,
     BestEffort,
     SizeUnreachable,
+    #[default]
     Error,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Report {
     pub input: String,
     pub status: Status,
@@ -51,20 +52,7 @@ impl Report {
     pub fn new(input: &Path) -> Self {
         Self {
             input: input.display().to_string(),
-            status: Status::Error,
-            output: None,
-            format: None,
-            width: None,
-            height: None,
-            input_width: None,
-            input_height: None,
-            input_bytes: None,
-            output_bytes: None,
-            quality: None,
-            dither: None,
-            tries: 0,
-            error: None,
-            elapsed_ms: 0,
+            ..Self::default()
         }
     }
 

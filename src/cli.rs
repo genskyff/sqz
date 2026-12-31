@@ -34,7 +34,7 @@ pub struct Cli {
     #[arg(short, long, conflicts_with_all = ["quality", "max_size", "min_quality", "best_effort", "colors", "dither"])]
     pub convert_only: bool,
 
-    /// Longest edge of the upright output in pixels; larger images are scaled down, smaller ones are left alone
+    /// Maximum long edge in pixels, after EXIF rotation; larger images are scaled down, smaller ones left alone
     #[arg(short = 'e', long, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_edge: Option<u32>,
 
@@ -60,7 +60,7 @@ pub struct Cli {
 
     /// Background for transparent images converted to JPEG, in hex RGB
     #[arg(long, default_value = "ffffff", value_parser = parse_color)]
-    pub background: Rgb,
+    pub background: [u8; 3],
 
     /// Maximum number of colors for lossy PNG, 2-256
     #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(2..=256))]
@@ -105,12 +105,8 @@ pub struct Cli {
 
 impl Cli {
     /// In the order ICC, EXIF, XMP
-    pub fn strips(&self) -> (bool, bool, bool) {
-        (
-            self.strip_all || self.strip_icc,
-            self.strip_all || self.strip_exif,
-            self.strip_all || self.strip_xmp,
-        )
+    pub fn strips(&self) -> [bool; 3] {
+        [self.strip_icc, self.strip_exif, self.strip_xmp].map(|strip| strip || self.strip_all)
     }
 }
 
@@ -132,9 +128,6 @@ pub enum Chroma {
     #[value(name = "444")]
     C444,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rgb(pub [u8; 3]);
 
 fn parse_size(s: &str) -> Result<u64, String> {
     let s = s.trim();
@@ -162,14 +155,14 @@ fn parse_size(s: &str) -> Result<u64, String> {
     Ok(bytes as u64)
 }
 
-fn parse_color(s: &str) -> Result<Rgb, String> {
+fn parse_color(s: &str) -> Result<[u8; 3], String> {
     let hex = s.trim().trim_start_matches('#');
     let err = || format!("invalid color {s:?}, expected 6 hex digits such as ffffff");
     if hex.len() != 6 {
         return Err(err());
     }
     let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| err());
-    Ok(Rgb([channel(0)?, channel(2)?, channel(4)?]))
+    Ok([channel(0)?, channel(2)?, channel(4)?])
 }
 
 fn parse_unit(s: &str) -> Result<f32, String> {
@@ -185,6 +178,10 @@ fn parse_unit(s: &str) -> Result<f32, String> {
 mod tests {
     use super::*;
 
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(["sqz", "a.png"].iter().chain(args))
+    }
+
     #[test]
     fn sizes() {
         assert_eq!(parse_size("500KB"), Ok(500_000));
@@ -199,14 +196,13 @@ mod tests {
 
     #[test]
     fn colors() {
-        assert_eq!(parse_color("#FF8000"), Ok(Rgb([255, 128, 0])));
+        assert_eq!(parse_color("#FF8000"), Ok([255, 128, 0]));
         assert!(parse_color("fff").is_err());
     }
 
     #[test]
     fn format_names() {
-        let format =
-            |name: &str| Cli::try_parse_from(["sqz", "a.png", "-f", name]).map(|c| c.format);
+        let format = |name: &str| parse(&["-f", name]).map(|c| c.format);
         for name in ["jpeg", "jpg", "JPG", "Jpeg"] {
             assert_eq!(format(name).unwrap(), FormatArg::Jpeg, "{name}");
         }
@@ -216,9 +212,7 @@ mod tests {
 
     #[test]
     fn max_edge_takes_a_positive_integer() {
-        let max_edge = |args: &[&str]| {
-            Cli::try_parse_from(["sqz", "a.png"].iter().chain(args)).map(|c| c.max_edge)
-        };
+        let max_edge = |args: &[&str]| parse(args).map(|c| c.max_edge);
         assert_eq!(max_edge(&[]).unwrap(), None);
         assert_eq!(max_edge(&["-e", "1600"]).unwrap(), Some(1600));
         assert_eq!(max_edge(&["--max-edge", "1"]).unwrap(), Some(1));
@@ -236,15 +230,9 @@ mod tests {
 
     #[test]
     fn convert_only_rejects_quality_options() {
-        let parse = |extra: &[&str]| {
-            Cli::try_parse_from(
-                ["sqz", "a.png", "-f", "webp", "--convert-only"]
-                    .iter()
-                    .chain(extra),
-            )
-        };
-        assert!(parse(&[]).is_ok());
-        assert!(parse(&["--chroma", "444"]).is_ok());
+        let convert = |extra: &[&str]| parse(&[&["-f", "webp", "--convert-only"], extra].concat());
+        assert!(convert(&[]).is_ok());
+        assert!(convert(&["--chroma", "444"]).is_ok());
         for extra in [
             &["-q", "80"][..],
             &["-s", "100KB"],
@@ -253,19 +241,15 @@ mod tests {
             &["--colors", "64"],
             &["--dither", "0"],
         ] {
-            assert!(parse(extra).is_err(), "{extra:?}");
+            assert!(convert(extra).is_err(), "{extra:?}");
         }
     }
 
     #[test]
     fn strip_all_covers_every_kind() {
-        let strips = |extra: &[&str]| {
-            Cli::try_parse_from(["sqz", "a.png"].iter().chain(extra))
-                .unwrap()
-                .strips()
-        };
-        assert_eq!(strips(&[]), (false, false, false));
-        assert_eq!(strips(&["--strip-all"]), (true, true, true));
-        assert_eq!(strips(&["--strip-exif"]), (false, true, false));
+        let strips = |args: &[&str]| parse(args).unwrap().strips();
+        assert_eq!(strips(&[]), [false; 3]);
+        assert_eq!(strips(&["--strip-all"]), [true; 3]);
+        assert_eq!(strips(&["--strip-exif"]), [false, true, false]);
     }
 }

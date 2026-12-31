@@ -9,7 +9,8 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use rayon::prelude::*;
 
 use crate::meta::{
-    Reorientation, exif_for_output, set_exif_dimensions, tiff_exif, xmp_for_output, xmp_for_resized,
+    Metadata, Reorientation, exif_for_output, exif_orientation, set_exif_dimensions,
+    xmp_for_output, xmp_for_resized,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,14 +32,17 @@ impl Pixels {
     pub fn into_rgba(self) -> Vec<u8> {
         match self {
             Self::Rgba(rgba) => rgba,
-            Self::Rgb(rgb) => rgb
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .flat_map(|&[r, g, b]| [r, g, b, 255])
-                .collect(),
+            Self::Rgb(rgb) => map_pixels(&rgb, |[r, g, b]| [r, g, b, 255]),
         }
     }
+}
+
+pub fn map_pixels<const A: usize, const B: usize>(
+    pixels: &[u8],
+    f: impl Fn([u8; A]) -> [u8; B],
+) -> Vec<u8> {
+    let mapped: Vec<_> = pixels.as_chunks().0.iter().map(|&p| f(p)).collect();
+    mapped.into_flattened()
 }
 
 /// Pixels are upright, and EXIF and XMP agree with their orientation and size
@@ -46,9 +50,7 @@ pub struct Decoded {
     pub width: u32,
     pub height: u32,
     pub pixels: Pixels,
-    pub icc: Option<Vec<u8>>,
-    pub exif: Option<Vec<u8>>,
-    pub xmp: Option<Vec<u8>>,
+    pub meta: Metadata,
 }
 
 impl Decoded {
@@ -66,19 +68,35 @@ impl Decoded {
             width,
             height,
             pixels,
-            icc,
-            exif: exif.and_then(|raw| exif_for_output(raw, width, height)),
-            xmp: xmp.and_then(|raw| xmp_for_output(raw, width, height, regions)),
+            meta: Metadata {
+                icc,
+                exif: exif.and_then(|raw| exif_for_output(raw, width, height)),
+                xmp: xmp.and_then(|raw| xmp_for_output(raw, width, height, regions)),
+            },
         }
     }
 
-    /// Scales down until the long edge fits `max_edge`, metadata included, and returns the previous size
+    fn upright(
+        mut img: DynamicImage,
+        orientation: Orientation,
+        icc: Option<Vec<u8>>,
+        exif: Option<&[u8]>,
+        xmp: Option<&[u8]>,
+    ) -> Self {
+        img.apply_orientation(orientation);
+        let (width, height) = (img.width(), img.height());
+        let pixels = Pixels::Rgba(img.into_rgba8().into_raw());
+        let regions = Reorientation::from_exif(orientation.to_exif());
+        Self::new(width, height, pixels, icc, exif, xmp, regions)
+    }
+
+    /// Scales the metadata too, and returns whether anything had to change
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub fn shrink_to_edge(&mut self, max_edge: u32) -> Option<(u32, u32)> {
+    pub fn shrink_to_edge(&mut self, max_edge: u32) -> bool {
         let source = (self.width, self.height);
         let long = self.width.max(self.height);
         if long <= max_edge {
-            return None;
+            return false;
         }
         let scaled = |v: u32| {
             let rounded =
@@ -91,15 +109,16 @@ impl Decoded {
             Pixels::Rgba(rgba) => Pixels::Rgba(resample::<4>(rgba, source, (width, height))),
         };
         (self.width, self.height) = (width, height);
-        if let Some(exif) = &mut self.exif {
+        if let Some(exif) = &mut self.meta.exif {
             set_exif_dimensions(exif, width, height);
         }
         let scale = f64::from(max_edge) / f64::from(long);
-        self.xmp = self
+        self.meta.xmp = self
+            .meta
             .xmp
             .as_deref()
             .and_then(|xmp| xmp_for_resized(xmp, width, height, scale));
-        Some(source)
+        true
     }
 }
 
@@ -168,7 +187,7 @@ fn resample<const C: usize>(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> 
     out
 }
 
-/// First input index and normalized weights of each output pixel, matching Lanczos3 in `image`
+/// First input index and normalized weights per output pixel, as when `image` downscales by Lanczos3
 fn lanczos3_weights(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {
     let sinc = |t: f32| {
         if t == 0.0 {
@@ -216,7 +235,6 @@ pub fn sniff(data: &[u8]) -> Option<InputFormat> {
         let box_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
         let end = box_len.clamp(16, data.len());
         let (fields, _) = data[8..end].as_chunks::<4>();
-        // Field 1 is the minor version
         let has_hevc_brand = fields.iter().enumerate().any(|(i, b)| {
             i != 1 && matches!(b, b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx")
         });
@@ -248,50 +266,37 @@ fn decode_with_image(data: &[u8], image_format: ImageFormat) -> Result<Decoded> 
     let orientation = decoder
         .orientation()
         .context("cannot read the EXIF orientation")?;
-    let mut img = DynamicImage::from_decoder(decoder).context("cannot decode the image")?;
-    img.apply_orientation(orientation);
-    let rgba = img.into_rgba8();
-    Ok(Decoded::new(
-        rgba.width(),
-        rgba.height(),
-        Pixels::Rgba(rgba.into_raw()),
+    let img = DynamicImage::from_decoder(decoder).context("cannot decode the image")?;
+    Ok(Decoded::upright(
+        img,
+        orientation,
         icc,
         exif.as_deref(),
         xmp.as_deref(),
-        Reorientation::from_exif(orientation.to_exif()),
     ))
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn decode_heic(data: &[u8], input_count: usize) -> Result<Decoded> {
     let info = heic::ImageInfo::from_bytes(data).map_err(|e| anyhow!("cannot parse HEIC: {e}"))?;
+    let container = heic::heif::parse(data, &heic::Unstoppable)
+        .map_err(|e| anyhow!("cannot parse HEIC: {e}"))?;
+    let item = container
+        .primary_item()
+        .context("HEIC has no primary image")?;
+    // Pixels come out upright, but iPhone MWG regions follow the EXIF orientation if there is one
+    let regions = match exif_orientation(info.exif.as_deref()) {
+        Orientation::NoTransforms => heic_reorientation(&item.transforms),
+        orientation => Reorientation::from_exif(orientation.to_exif()),
+    };
     let workers = rayon::current_num_threads();
     let threads = workers.div_ceil(input_count);
     // A single image converts to RGB faster in parallel, a batch takes less memory streamed
-    let stream = threads < workers && !info.has_alpha;
-    let mut rgb_len = None;
-    // Pixels come out upright, but iPhone MWG regions follow the EXIF orientation if there is one
-    let mut regions = info
-        .exif
-        .as_deref()
-        .and_then(tiff_exif)
-        .and_then(Orientation::from_exif_chunk)
-        .filter(|&o| o != Orientation::NoTransforms)
-        .map(|o| Reorientation::from_exif(o.to_exif()));
-    let need_transforms = info.xmp.is_some() && regions.is_none();
-    if stream || need_transforms {
-        let container = heic::heif::parse(data, &heic::Unstoppable)
-            .map_err(|e| anyhow!("cannot parse HEIC: {e}"))?;
-        let item = container
-            .primary_item()
-            .context("HEIC has no primary image")?;
-        if stream {
-            rgb_len = streaming_rgb_len(&container, &item);
-        }
-        if need_transforms {
-            regions = Some(heic_reorientation(&item.transforms));
-        }
-    }
+    let rgb_len = if threads < workers && !info.has_alpha {
+        streaming_rgb_len(&container, &item)
+    } else {
+        None
+    };
     let (width, height, pixels) = heic_pixels(data, threads, info.has_alpha, rgb_len)
         .map_err(|e| anyhow!("cannot decode HEIC: {e}"))?;
     Ok(Decoded::new(
@@ -301,7 +306,7 @@ fn decode_heic(data: &[u8], input_count: usize) -> Result<Decoded> {
         info.icc_profile,
         info.exif.as_deref(),
         info.xmp.as_deref(),
-        regions.unwrap_or_default(),
+        regions,
     ))
 }
 
@@ -312,28 +317,19 @@ fn heic_pixels(
     rgb_len: Option<usize>,
 ) -> heic::Result<(u32, u32, Pixels)> {
     let config = DecoderConfig::new();
-    let layout = if alpha {
-        PixelLayout::Rgba8
-    } else {
-        PixelLayout::Rgb8
-    };
-    let request = config
-        .decode_request(data)
-        .with_output_layout(layout)
-        .with_max_threads(threads);
+    let request = config.decode_request(data).with_max_threads(threads);
+    if alpha {
+        let out = request.with_output_layout(PixelLayout::Rgba8).decode()?;
+        return Ok((out.width, out.height, Pixels::Rgba(out.data)));
+    }
+    let request = request.with_output_layout(PixelLayout::Rgb8);
     if let Some(len) = rgb_len {
         let mut rgb = vec![0; len];
         let (w, h) = request.decode_into(&mut rgb)?;
         return Ok((w, h, Pixels::Rgb(rgb)));
     }
-
     let out = request.decode()?;
-    let pixels = if alpha {
-        Pixels::Rgba(out.data)
-    } else {
-        Pixels::Rgb(out.data)
-    };
-    Ok((out.width, out.height, pixels))
+    Ok((out.width, out.height, Pixels::Rgb(out.data)))
 }
 
 fn streaming_rgb_len(container: &HeifContainer<'_>, item: &Item) -> Option<usize> {
@@ -399,35 +395,16 @@ fn decode_webp(data: &[u8]) -> Result<Decoded> {
     }
     let (rgba, width, height) =
         zenwebp::oneshot::decode_rgba(data).map_err(|e| anyhow!("cannot decode WebP: {e}"))?;
-    // The WebP decoder does not apply the EXIF orientation
-    let orientation = info
-        .exif
-        .as_deref()
-        .and_then(tiff_exif)
-        .and_then(Orientation::from_exif_chunk)
-        .unwrap_or(Orientation::NoTransforms);
-    let rgba =
+    let img =
         RgbaImage::from_raw(width, height, rgba).context("WebP pixel data has the wrong length")?;
-    let mut img = DynamicImage::ImageRgba8(rgba);
-    img.apply_orientation(orientation);
-    let rgba = img.into_rgba8();
-    Ok(Decoded::new(
-        rgba.width(),
-        rgba.height(),
-        Pixels::Rgba(rgba.into_raw()),
+    let orientation = exif_orientation(info.exif.as_deref());
+    Ok(Decoded::upright(
+        img.into(),
+        orientation,
         info.icc_profile,
         info.exif.as_deref(),
         info.xmp.as_deref(),
-        Reorientation::from_exif(orientation.to_exif()),
     ))
-}
-
-/// Path of a sample image in `assets/`
-#[cfg(test)]
-pub fn sample(name: &str) -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("assets")
-        .join(name)
 }
 
 #[cfg(test)]
@@ -435,7 +412,7 @@ mod tests {
     use image::imageops::{self, FilterType};
 
     use super::*;
-    use crate::meta::ROTATED_TIFF;
+    use crate::fixtures::{ROTATED_TIFF, noise, sample};
 
     #[test]
     fn sniff_formats() {
@@ -473,7 +450,7 @@ mod tests {
         let single = decode(&data, 1).unwrap();
         let batch = decode(&data, 2).unwrap();
         assert_eq!((batch.width, batch.height), (4000, 3000));
-        assert_eq!(batch.exif, single.exif);
+        assert_eq!(batch.meta.exif, single.meta.exif);
         let (Pixels::Rgb(a), Pixels::Rgb(b)) = (single.pixels, batch.pixels) else {
             panic!("opaque HEIC should decode to RGB");
         };
@@ -502,9 +479,7 @@ mod tests {
             width,
             height,
             pixels: Pixels::Rgba(rgba),
-            icc: None,
-            exif: None,
-            xmp: None,
+            meta: Metadata::default(),
         }
     }
 
@@ -516,7 +491,6 @@ mod tests {
             // The short edge is rounded and keeps at least 1 pixel
             ((100, 33), 50, Some((50, 17))),
             ((200, 1), 10, Some((10, 1))),
-            // Images within the limit are left alone
             ((80, 40), 80, None),
             ((80, 40), 200, None),
         ] {
@@ -524,10 +498,7 @@ mod tests {
                 .flat_map(|i| [(i % width) as u8, (i / width) as u8, 128, 255])
                 .collect();
             let mut img = bare(width, height, source.clone());
-            assert_eq!(
-                img.shrink_to_edge(max_edge),
-                expected.map(|_| (width, height))
-            );
+            assert_eq!(img.shrink_to_edge(max_edge), expected.is_some());
             let (w, h) = expected.unwrap_or((width, height));
             assert_eq!((img.width, img.height), (w, h));
             let rgba = img.pixels.into_rgba();
@@ -561,17 +532,12 @@ mod tests {
 
     #[test]
     fn resample_matches_image_lanczos3() {
-        let mut state = 5u32;
-        let mut noise = || {
-            state = state.wrapping_mul(1103515245).wrapping_add(12345) & 0x7fff_ffff;
-            (state >> 16) as u8
-        };
+        let mut noise = noise();
         for (from, to) in [
             ((67, 41), (23, 14)),
             ((50, 37), (49, 36)),
             ((200, 3), (10, 1)),
         ] {
-            // One opaque, one whose alpha changes slowly along x
             for opaque in [true, false] {
                 let rgba: Vec<u8> = (0..from.0 * from.1)
                     .flat_map(|i| {
@@ -581,13 +547,7 @@ mod tests {
                     .collect();
                 let resized = resample::<4>(&rgba, from, to);
                 if opaque {
-                    let rgb: Vec<_> = rgba
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .flat_map(|p| &p[..3])
-                        .copied()
-                        .collect();
+                    let rgb = map_pixels(&rgba, |[r, g, b, _]| [r, g, b]);
                     assert_eq!(
                         Pixels::Rgb(resample::<3>(&rgb, from, to)).into_rgba(),
                         resized
@@ -616,7 +576,7 @@ mod tests {
             })
             .collect();
         let mut img = bare(12, 3, rgba);
-        assert_eq!(img.shrink_to_edge(4), Some((12, 3)));
+        assert!(img.shrink_to_edge(4));
         let rgba = img.pixels.into_rgba();
         let pixels = rgba.as_chunks::<4>().0;
         assert!(pixels.iter().any(|p| (1..255).contains(&p[3])));
@@ -645,10 +605,11 @@ mod tests {
             .encode()
             .unwrap();
         let mut out = decode(&webp, 1).unwrap();
-        assert_eq!(out.shrink_to_edge(40), Some((40, 80)));
+        assert_eq!((out.width, out.height), (40, 80));
+        assert!(out.shrink_to_edge(40));
         assert_eq!((out.width, out.height), (20, 40));
 
-        let exif = out.exif.unwrap();
+        let exif = out.meta.exif.unwrap();
         assert_eq!(
             Orientation::from_exif_chunk(&exif),
             Some(Orientation::NoTransforms)
@@ -656,7 +617,7 @@ mod tests {
         // The two size entries hold their values at bytes 18 and 30
         assert_eq!((exif[18], exif[30]), (20, 40));
         assert_eq!(
-            String::from_utf8(out.xmp.unwrap()).unwrap(),
+            String::from_utf8(out.meta.xmp.unwrap()).unwrap(),
             r#"<rdf:Description tiff:Orientation="1" tiff:ImageWidth="20" tiff:ImageLength="40"/>"#
         );
     }

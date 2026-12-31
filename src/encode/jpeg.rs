@@ -4,44 +4,43 @@ use zenjpeg::encoder::{
 };
 
 use super::{icc_matches, is_gray, is_opaque};
-use crate::cli::{Chroma, Rgb};
-use crate::decode::Pixels;
+use crate::cli::Chroma;
+use crate::decode::{Pixels, map_pixels};
 use crate::meta::Metadata;
 
 /// Capacity of an APP1 segment; the encoder truncates anything longer into corrupt data
 const MAX_EXIF_BYTES: usize = 65527;
 const MAX_XMP_BYTES: usize = 65504;
 
-pub struct JpegJob<'a> {
+pub struct JpegJob {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
     layout: PixelLayout,
-    gray: bool,
     chroma: ChromaSubsampling,
-    meta: Metadata<'a>,
+    meta: Metadata,
 }
 
-impl<'a> JpegJob<'a> {
+impl JpegJob {
     pub fn new(
         width: u32,
         height: u32,
         pixels: Pixels,
         chroma: Chroma,
-        background: Rgb,
-        meta: Metadata<'a>,
+        background: [u8; 3],
+        meta: Metadata,
     ) -> Self {
-        let allow_gray = meta.icc.is_none_or(|p| icc_matches(p, true));
+        let allow_gray = meta.icc.as_ref().is_none_or(|p| icc_matches(p, true));
         let (pixels, layout) = match pixels {
             Pixels::Rgb(rgb) if allow_gray && is_gray::<3>(&rgb) => {
-                (rgb.into_iter().step_by(3).collect(), PixelLayout::Gray8Srgb)
+                (map_pixels(&rgb, |[v, _, _]| [v]), PixelLayout::Gray8Srgb)
             }
             Pixels::Rgb(rgb) => (rgb, PixelLayout::Rgb8Srgb),
             Pixels::Rgba(rgba) if !is_opaque(&rgba) => {
-                (flatten(&rgba, background.0), PixelLayout::Rgb8Srgb)
+                (flatten(&rgba, background), PixelLayout::Rgb8Srgb)
             }
             Pixels::Rgba(rgba) if allow_gray && is_gray::<4>(&rgba) => (
-                rgba.into_iter().step_by(4).collect(),
+                map_pixels(&rgba, |[v, _, _, _]| [v]),
                 PixelLayout::Gray8Srgb,
             ),
             Pixels::Rgba(rgba) => (rgba, PixelLayout::Rgba8Srgb),
@@ -52,7 +51,6 @@ impl<'a> JpegJob<'a> {
             height,
             pixels,
             layout,
-            gray,
             chroma: match chroma {
                 Chroma::C420 => ChromaSubsampling::Quarter,
                 Chroma::C444 => ChromaSubsampling::None,
@@ -67,7 +65,7 @@ impl<'a> JpegJob<'a> {
 
     pub fn encode(&self, quality: u8) -> Result<Vec<u8>> {
         let q = Quality::ApproxMozjpeg(quality);
-        let config = if self.gray {
+        let config = if self.layout == PixelLayout::Gray8Srgb {
             EncoderConfig::grayscale(q)
         } else {
             EncoderConfig::ycbcr(q, self.chroma)
@@ -76,13 +74,13 @@ impl<'a> JpegJob<'a> {
         // Some decoders, such as the Claude API, reject progressive JPEG with restart markers
         .restart_mcu_rows(0);
         let mut request = config.request();
-        if let Some(icc) = self.meta.icc {
+        if let Some(icc) = &self.meta.icc {
             request = request.icc_profile(icc);
         }
-        if let Some(exif) = self.meta.exif {
-            request = request.exif(Exif::raw(exif));
+        if let Some(exif) = &self.meta.exif {
+            request = request.exif(Exif::raw(exif.as_slice()));
         }
-        if let Some(xmp) = self.meta.xmp {
+        if let Some(xmp) = &self.meta.xmp {
             request = request.xmp(xmp);
         }
         request
@@ -91,23 +89,27 @@ impl<'a> JpegJob<'a> {
     }
 }
 
-fn flatten(rgba: &[u8], bg: [u8; 3]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgba.len() / 4 * 3);
-    for p in rgba.as_chunks::<4>().0 {
-        let a = u32::from(p[3]);
-        for c in 0..3 {
-            let v = (u32::from(p[c]) * a + u32::from(bg[c]) * (255 - a) + 127) / 255;
-            out.push(v as u8);
-        }
-    }
-    out
+fn flatten(rgba: &[u8], background: [u8; 3]) -> Vec<u8> {
+    map_pixels(rgba, |[r, g, b, a]| {
+        let a = u32::from(a);
+        let blend = |v: u8, behind: u8| {
+            ((u32::from(v) * a + u32::from(behind) * (255 - a) + 127) / 255) as u8
+        };
+        [
+            blend(r, background[0]),
+            blend(g, background[1]),
+            blend(b, background[2]),
+        ]
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::decode::decode;
-    use crate::meta::{ROTATED_TIFF, ROTATED_XMP};
+    use crate::fixtures::{
+        ROTATED_TIFF, ROTATED_XMP, assert_has_rotated_metadata, rotated_metadata,
+    };
 
     #[test]
     fn flatten_blends_alpha() {
@@ -120,36 +122,26 @@ mod tests {
 
     #[test]
     fn writes_metadata_unless_too_large() {
-        let rgba = [200, 100, 50, 255].repeat(8 * 4);
-        let encode = |exif: &[u8], xmp: &[u8]| {
-            let meta = Metadata {
-                icc: None,
-                exif: Some(exif),
-                xmp: Some(xmp),
-            };
-            let job = JpegJob::new(
-                8,
-                4,
-                Pixels::Rgba(rgba.clone()),
-                Chroma::C420,
-                Rgb([255; 3]),
-                meta,
-            );
-            decode(&job.encode(80).unwrap(), 1).unwrap()
+        let encode = |meta: Metadata| {
+            let pixels = Pixels::Rgba([200, 100, 50, 255].repeat(8 * 4));
+            JpegJob::new(8, 4, pixels, Chroma::C420, [255; 3], meta)
+                .encode(80)
+                .unwrap()
         };
-        // Reading it back rotates it, so EXIF was written
-        let out = encode(ROTATED_TIFF, ROTATED_XMP);
-        assert_eq!((out.width, out.height), (4, 8));
-        assert!(out.exif.is_some());
-        assert!(out.xmp.is_some());
+        assert_has_rotated_metadata(&encode(rotated_metadata()));
 
-        let mut huge_exif = ROTATED_TIFF.to_vec();
-        huge_exif.resize(MAX_EXIF_BYTES + 1, 0);
-        let mut huge_xmp = ROTATED_XMP.to_vec();
-        huge_xmp.resize(MAX_XMP_BYTES + 1, b' ');
-        let out = encode(&huge_exif, &huge_xmp);
+        let mut exif = ROTATED_TIFF.to_vec();
+        exif.resize(MAX_EXIF_BYTES + 1, 0);
+        let mut xmp = ROTATED_XMP.to_vec();
+        xmp.resize(MAX_XMP_BYTES + 1, b' ');
+        let jpeg = encode(Metadata {
+            icc: None,
+            exif: Some(exif),
+            xmp: Some(xmp),
+        });
+        let out = decode(&jpeg, 1).unwrap();
         assert_eq!((out.width, out.height), (8, 4));
-        assert!(out.exif.is_none());
-        assert!(out.xmp.is_none());
+        assert!(out.meta.exif.is_none());
+        assert!(out.meta.xmp.is_none());
     }
 }

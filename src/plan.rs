@@ -10,8 +10,8 @@ use crate::decode::{self, InputFormat};
 use crate::encode::OutputFormat;
 
 pub struct Plan {
-    pub input_format: InputFormat,
     pub format: OutputFormat,
+    pub keeps_format: bool,
     pub output: PathBuf,
 }
 
@@ -24,34 +24,31 @@ pub fn expand_inputs(inputs: &[PathBuf]) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut expanded = Vec::new();
     for input in inputs {
-        let matches: Vec<PathBuf> = if input.exists() || !is_pattern(input) {
-            vec![input.clone()]
-        } else {
+        let matches: Vec<PathBuf> = if is_pattern(input) {
             glob::glob_with(&input.to_string_lossy(), options)
                 .into_iter()
                 .flatten()
                 .flatten()
                 .filter(|p| p.is_file())
                 .collect()
+        } else {
+            vec![input.clone()]
         };
         if matches.is_empty() {
             expanded.push(input.clone());
         }
-        for path in matches {
-            if seen.insert(path_key(&path)) {
-                expanded.push(path);
-            }
-        }
+        expanded.extend(matches.into_iter().filter(|p| seen.insert(path_key(p))));
     }
     expanded
 }
 
+/// Wildcard characters are allowed in file names outside Windows
 fn is_pattern(path: &Path) -> bool {
-    path.to_string_lossy().contains(['*', '?'])
+    path.to_string_lossy().contains(['*', '?']) && !path.exists()
 }
 
 pub fn plan(cli: &Cli, input: &Path) -> Result<Plan> {
-    if is_pattern(input) && !input.exists() {
+    if is_pattern(input) {
         bail!("no files match the pattern");
     }
     let mut head = Vec::with_capacity(512);
@@ -62,11 +59,12 @@ pub fn plan(cli: &Cli, input: &Path) -> Result<Plan> {
         .context("cannot read the file")?;
     let input_format = decode::sniff(&head).context(decode::UNSUPPORTED_INPUT)?;
 
-    let format = explicit_format(cli).unwrap_or(match input_format {
+    let default = match input_format {
         InputFormat::Png => OutputFormat::Png,
         InputFormat::Jpeg | InputFormat::Heic => OutputFormat::Jpeg,
         InputFormat::Webp => OutputFormat::Webp,
-    });
+    };
+    let format = explicit_format(cli).unwrap_or(default);
 
     let output = output_path(cli, input, format);
     if !cli.overwrite && output.exists() {
@@ -79,8 +77,8 @@ pub fn plan(cli: &Cli, input: &Path) -> Result<Plan> {
         );
     }
     Ok(Plan {
-        input_format,
         format,
+        keeps_format: format == default && input_format != InputFormat::Heic,
         output,
     })
 }
@@ -138,6 +136,7 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+    use crate::fixtures::sample;
 
     #[test]
     fn expand_inputs_globs_and_dedupes() {
@@ -174,9 +173,8 @@ mod tests {
             ("sample.png", OutputFormat::Png, "sample.png"),
             ("sample.webp", OutputFormat::Webp, "sample.webp"),
         ] {
-            let input = decode::sample(name);
             let cli = Cli::try_parse_from(["sqz", "a", "-d", "out", "-y"]).unwrap();
-            let plan = plan(&cli, &input).unwrap();
+            let plan = plan(&cli, &sample(name)).unwrap();
             assert_eq!(plan.format, format, "{name}");
             assert_eq!(plan.output, Path::new("out").join(output), "{name}");
         }

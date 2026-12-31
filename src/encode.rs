@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::cli::Cli;
-use crate::decode::{InputFormat, Pixels};
+use crate::decode::Pixels;
 use crate::meta::Metadata;
 use jpeg::JpegJob;
 pub use png::Effort;
@@ -41,46 +41,30 @@ impl OutputFormat {
         }
     }
 
-    pub fn same_as(self, input: InputFormat) -> bool {
-        matches!(
-            (self, input),
-            (OutputFormat::Jpeg, InputFormat::Jpeg)
-                | (OutputFormat::Png, InputFormat::Png)
-                | (OutputFormat::Webp, InputFormat::Webp)
-        )
-    }
-
-    /// Above 95, lossy formats grow sharply without a visible gain
-    pub fn size_mode_ceiling(self) -> u8 {
+    /// Default lowest and highest quality for -s; above 95, lossy formats grow sharply without a visible gain
+    pub fn size_mode_bounds(self) -> (u8, u8) {
         match self {
-            OutputFormat::Jpeg | OutputFormat::Webp => 95,
-            OutputFormat::Png => 100,
-        }
-    }
-
-    pub fn size_mode_floor(self) -> u8 {
-        match self {
-            OutputFormat::Jpeg | OutputFormat::Webp => 1,
-            OutputFormat::Png => 30,
+            OutputFormat::Jpeg | OutputFormat::Webp => (1, 95),
+            OutputFormat::Png => (30, 100),
         }
     }
 }
 
-pub enum Encoder<'a> {
-    Jpeg(JpegJob<'a>),
-    Png(PngJob<'a>),
-    Webp(WebpJob<'a>),
+pub enum Encoder {
+    Jpeg(JpegJob),
+    Png(PngJob),
+    Webp(WebpJob),
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure_all)]
-impl<'a> Encoder<'a> {
+impl Encoder {
     pub fn new(
         format: OutputFormat,
         cli: &Cli,
         width: u32,
         height: u32,
         pixels: Pixels,
-        meta: Metadata<'a>,
+        meta: Metadata,
     ) -> Self {
         match format {
             OutputFormat::Jpeg => Encoder::Jpeg(JpegJob::new(
@@ -113,23 +97,15 @@ impl<'a> Encoder<'a> {
 
     pub fn convert(&self) -> Result<Vec<u8>> {
         match self {
-            Encoder::Jpeg(job) => job.encode(100),
-            Encoder::Png(job) => job.encode(100, Effort::Final),
+            Encoder::Jpeg(_) | Encoder::Png(_) => self.encode(100, Effort::Final),
             Encoder::Webp(job) => job.lossless(),
         }
     }
 
-    pub fn refine(&self, quality: u8, searched: Vec<u8>) -> Result<Vec<u8>> {
+    pub fn dither(&self, quality: u8) -> Option<f32> {
         match self {
-            Encoder::Png(job) if quality < 100 => job.refine(quality, searched),
-            _ => Ok(searched),
-        }
-    }
-
-    pub fn dither(&self) -> Option<f32> {
-        match self {
-            Encoder::Jpeg(_) | Encoder::Webp(_) => None,
-            Encoder::Png(job) => Some(job.dither()),
+            Encoder::Png(job) if quality < 100 => Some(job.dither()),
+            _ => None,
         }
     }
 

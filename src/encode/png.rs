@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::Mutex;
@@ -8,6 +9,7 @@ use flate2::write::ZlibEncoder;
 use rayon::prelude::*;
 
 use super::{icc_matches, is_gray, is_opaque};
+use crate::decode::map_pixels;
 use crate::meta::Metadata;
 
 /// A search only estimates lossy sizes, but finalizes lossless ones unless they exceed `cap`
@@ -73,77 +75,69 @@ const COLOR_INDEXED: u8 = 3;
 const COLOR_GRAY_ALPHA: u8 = 4;
 const COLOR_RGBA: u8 = 6;
 
-/// Filtered rows of a search step, kept so that finalizing only has to recompress them
+/// A search step, kept so that finalizing only has to recompress its filtered rows
 struct Probe {
     quality: u8,
     filtered: Vec<u8>,
-    header_len: usize,
-    idat_len: usize,
+    head: Vec<u8>,
+    idat: Vec<u8>,
 }
 
 impl Probe {
-    fn refine(self, mut png: Vec<u8>) -> Vec<u8> {
-        if let Some(idat) = zlib_within(BEST_LEVEL, self.idat_len - 1, |w| {
-            w.write_all(&self.filtered)
-        }) {
-            png.truncate(self.header_len);
-            finish(&mut png, &idat);
-        }
-        png
+    fn finalize(self) -> Vec<u8> {
+        let limit = self.idat.len() - 1;
+        let best = zlib_within(BEST_LEVEL, limit, |w| w.write_all(&self.filtered));
+        assemble(&self.head, &best.unwrap_or(self.idat))
     }
 }
 
 #[derive(Default)]
 struct Probes {
+    /// The highest quality within the cap
     best: Option<Probe>,
-    over: Vec<(Probe, Vec<u8>)>,
+    /// The lowest quality over the cap, where climbing starts, and the highest, where retesting does
+    over: Vec<Probe>,
 }
 
 impl Probes {
-    fn record(&mut self, probe: Probe, png: &[u8], cap: u64) {
-        if png.len() as u64 <= cap {
-            if self.best.as_ref().is_none_or(|p| probe.quality > p.quality) {
-                self.best = Some(probe);
+    fn record(&mut self, probe: Probe, fits: bool) {
+        if !fits {
+            self.over.push(probe);
+            self.over.sort_by_key(|p| p.quality);
+            if self.over.len() > 2 {
+                self.over.remove(1);
             }
-            return;
-        }
-        // Climbing starts at the lowest quality over the cap, retesting at the highest
-        let i = self
-            .over
-            .partition_point(|(p, _)| p.quality < probe.quality);
-        if self.over.len() == 2 && i == 1 {
-            return;
-        }
-        self.over.insert(i, (probe, png.to_vec()));
-        if self.over.len() > 2 {
-            self.over.remove(1);
+        } else if self.best.as_ref().is_none_or(|p| probe.quality > p.quality) {
+            self.best = Some(probe);
         }
     }
 
-    fn take_over(&mut self, quality: u8) -> Option<(Probe, Vec<u8>)> {
-        let i = self.over.iter().position(|(p, _)| p.quality == quality)?;
-        Some(self.over.remove(i))
+    fn take(&mut self, quality: u8) -> Option<Probe> {
+        match self.over.iter().position(|p| p.quality == quality) {
+            Some(i) => Some(self.over.remove(i)),
+            None => self.best.take_if(|p| p.quality == quality),
+        }
     }
 }
 
-pub struct PngJob<'a> {
+pub struct PngJob {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
     probes: Mutex<Probes>,
-    meta: Metadata<'a>,
+    meta: Metadata,
     max_colors: u32,
     dither: f32,
 }
 
-impl<'a> PngJob<'a> {
+impl PngJob {
     pub fn new(
         width: u32,
         height: u32,
         mut rgba: Vec<u8>,
         max_colors: u32,
         dither: f32,
-        meta: Metadata<'a>,
+        meta: Metadata,
     ) -> Self {
         // The RGB of fully transparent pixels is invisible and compresses best as zeros
         for p in rgba.as_chunks_mut::<4>().0 {
@@ -176,44 +170,31 @@ impl<'a> PngJob<'a> {
             return Ok(self.lossless(effort));
         }
         if effort == Effort::Final {
-            let cached = self.probes.lock().unwrap().take_over(quality);
-            if let Some((probe, png)) = cached {
-                return Ok(probe.refine(png));
+            // Taken in a statement of its own, so that the lock is free while compressing
+            let probe = self.probes.lock().unwrap().take(quality);
+            if let Some(probe) = probe {
+                return Ok(probe.finalize());
             }
         }
         let raster = self.quantize(quality)?;
         let (filtered, idat) = compress(&raster, (effort == Effort::Final).then_some(usize::MAX));
-        let mut png = header(&raster, self.width, self.height, idat.len(), self.meta);
-        let header_len = png.len();
-        finish(&mut png, &idat);
+        let head = self.head(&raster);
+        let png = assemble(&head, &idat);
         if let Effort::Search { cap } = effort {
             let probe = Probe {
                 quality,
                 filtered,
-                header_len,
-                idat_len: idat.len(),
+                head,
+                idat,
             };
-            self.probes.lock().unwrap().record(probe, &png, cap);
+            let fits = png.len() as u64 <= cap;
+            self.probes.lock().unwrap().record(probe, fits);
         }
         Ok(png)
     }
 
-    pub fn refine(&self, quality: u8, searched: Vec<u8>) -> Result<Vec<u8>> {
-        let probe = self.probes.lock().unwrap().best.take();
-        if let Some(p) = probe.filter(|p| p.quality == quality) {
-            return Ok(p.refine(searched));
-        }
-        // Sizes are not monotonic, so the cached quality may be above the one found
-        let refined = self.encode(quality, Effort::Final)?;
-        Ok(if refined.len() < searched.len() {
-            refined
-        } else {
-            searched
-        })
-    }
-
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    fn quantize(&self, quality: u8) -> Result<Raster> {
+    fn quantize(&self, quality: u8) -> Result<Raster<'_>> {
         let pixels = bytemuck::cast_slice(&self.rgba);
         let quant_err = |e: imagequant::Error| anyhow!("cannot quantize PNG: {e}");
         let mut attr = imagequant::new();
@@ -234,8 +215,8 @@ impl<'a> PngJob<'a> {
 
     fn lossless(&self, effort: Effort) -> Vec<u8> {
         let opaque = is_opaque(&self.rgba);
-        let gray =
-            self.meta.icc.is_none_or(|icc| icc_matches(icc, true)) && is_gray::<4>(&self.rgba);
+        let icc = self.meta.icc.as_ref();
+        let gray = icc.is_none_or(|p| icc_matches(p, true)) && is_gray::<4>(&self.rgba);
 
         let mut candidates = vec![Raster::truecolor(&self.rgba, self.width, gray, opaque)];
         if let Some((palette, indices)) = exact_palette(&self.rgba) {
@@ -253,47 +234,65 @@ impl<'a> PngJob<'a> {
             })
             .min_by_key(|(_, idat)| idat.len())
             .expect("there is at least one candidate");
-        let mut png = header(&raster, self.width, self.height, idat.len(), self.meta);
-        finish(&mut png, &idat);
-        png
+        assemble(&self.head(&raster), &idat)
+    }
+
+    fn head(&self, raster: &Raster) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let (width, height) = (self.width.to_be_bytes(), self.height.to_be_bytes());
+        // Bit depth, color type, compression, filter, interlace
+        let format = [raster.bit_depth, raster.color_type, 0, 0, 0];
+        write_chunk(&mut out, b"IHDR", &[&width, &height, &format]);
+
+        let gray = matches!(raster.color_type, COLOR_GRAY | COLOR_GRAY_ALPHA);
+        if let Some(icc) = self.meta.icc.as_ref().filter(|p| icc_matches(p, gray)) {
+            // Profile name, NUL, compression method
+            let name = b"ICC Profile\0\0";
+            write_chunk(&mut out, b"iCCP", &[name, &zlib(icc, BEST_LEVEL)]);
+        }
+        if let Some(exif) = &self.meta.exif {
+            write_chunk(&mut out, b"eXIf", &[exif]);
+        }
+        if let Some(xmp) = &self.meta.xmp {
+            // Keyword, NUL, no compression as XMP requires, method, empty language tag and translated keyword
+            write_chunk(&mut out, b"iTXt", &[b"XML:com.adobe.xmp\0\0\0\0\0", xmp]);
+        }
+        if !raster.plte.is_empty() {
+            write_chunk(&mut out, b"PLTE", &[&raster.plte]);
+        }
+        if !raster.trns.is_empty() {
+            write_chunk(&mut out, b"tRNS", &[&raster.trns]);
+        }
+        out
     }
 }
 
-struct Raster {
+struct Raster<'a> {
     color_type: u8,
     bit_depth: u8,
     /// Bytes to the left neighbor when filtering, at least 1
     filter_bpp: usize,
     row_bytes: usize,
-    rows: Vec<u8>,
+    rows: Cow<'a, [u8]>,
     plte: Vec<u8>,
     trns: Vec<u8>,
 }
 
-impl Raster {
-    fn truecolor(rgba: &[u8], width: u32, gray: bool, opaque: bool) -> Self {
-        let pixels = rgba.as_chunks::<4>().0;
+impl<'a> Raster<'a> {
+    fn truecolor(rgba: &'a [u8], width: u32, gray: bool, opaque: bool) -> Self {
         let (color_type, filter_bpp, rows) = match (gray, opaque) {
-            (true, true) => (COLOR_GRAY, 1, pixels.iter().map(|p| p[0]).collect()),
+            (true, true) => (COLOR_GRAY, 1, map_pixels(rgba, |[v, _, _, _]| [v]).into()),
             (true, false) => (
                 COLOR_GRAY_ALPHA,
                 2,
-                pixels
-                    .iter()
-                    .map(|p| [p[0], p[3]])
-                    .collect::<Vec<_>>()
-                    .into_flattened(),
+                map_pixels(rgba, |[v, _, _, a]| [v, a]).into(),
             ),
             (false, true) => (
                 COLOR_RGB,
                 3,
-                pixels
-                    .iter()
-                    .map(|p| [p[0], p[1], p[2]])
-                    .collect::<Vec<_>>()
-                    .into_flattened(),
+                map_pixels(rgba, |[r, g, b, _]| [r, g, b]).into(),
             ),
-            (false, false) => (COLOR_RGBA, 4, rgba.to_vec()),
+            (false, false) => (COLOR_RGBA, 4, rgba.into()),
         };
         Self {
             color_type,
@@ -364,7 +363,7 @@ impl Raster {
             bit_depth,
             filter_bpp: 1,
             row_bytes,
-            rows,
+            rows: rows.into(),
             plte,
             trns,
         }
@@ -379,19 +378,14 @@ fn exact_palette(rgba: &[u8]) -> Option<(Vec<[u8; 4]>, Vec<u8>)> {
     for &color in rgba.as_chunks::<4>().0 {
         let index = match last {
             Some((c, i)) if c == color => i,
-            _ => match lookup.get(&color) {
-                Some(&i) => i,
-                None => {
-                    if palette.len() == 256 {
-                        return None;
-                    }
-                    let i = palette.len() as u8;
-                    lookup.insert(color, i);
-                    palette.push(color);
-                    i
-                }
-            },
+            _ => *lookup.entry(color).or_insert_with(|| {
+                palette.push(color);
+                (palette.len() - 1) as u8
+            }),
         };
+        if palette.len() > 256 {
+            return None;
+        }
         last = Some((color, index));
         indices.push(index);
     }
@@ -415,10 +409,11 @@ const ALL_FILTERS: [Filter; 6] = [
 ];
 const INDEXED_FILTERS: [Filter; 2] = [Filter::Fixed(0), Filter::MinSum];
 
-/// The filtered rows that compress best and their IDAT
+/// The filtered rows that compress best and their IDAT, at the best level if that fits `refine_limit`
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn compress(raster: &Raster, refine_limit: Option<usize>) -> (Vec<u8>, Vec<u8>) {
-    let filters: &[Filter] = if raster.color_type == COLOR_INDEXED || raster.bit_depth < 8 {
+    let indexed = raster.color_type == COLOR_INDEXED;
+    let filters: &[Filter] = if indexed {
         &INDEXED_FILTERS
     } else {
         &ALL_FILTERS
@@ -429,14 +424,13 @@ fn compress(raster: &Raster, refine_limit: Option<usize>) -> (Vec<u8>, Vec<u8>) 
         out
     };
     // Indexed images are usually smallest unfiltered, so start the best level on that early
-    let speculate = raster.color_type == COLOR_INDEXED
-        && refine_limit == Some(usize::MAX)
-        && rayon::current_num_threads() >= 3;
+    let speculate =
+        indexed && refine_limit == Some(usize::MAX) && rayon::current_num_threads() >= 3;
     let (filter, filtered, trial, best) = filters
         .par_iter()
         .map(|&f| {
             // Fixed filters are cheap to repeat; MinSum is not, so keep its rows
-            if raster.color_type != COLOR_INDEXED && matches!(f, Filter::Fixed(_)) {
+            if !indexed && matches!(f, Filter::Fixed(_)) {
                 let trial = zlib_within(PROBE_LEVEL, usize::MAX, |w| apply_filter(raster, f, w))
                     .expect("nothing stops an unlimited encoder");
                 (f, None, trial, None)
@@ -513,7 +507,7 @@ fn apply_filter(raster: &Raster, filter: Filter, out: &mut impl Write) -> io::Re
 }
 
 fn filter_row(t: u8, row: &[u8], prev: &[u8], bpp: usize, out: &mut [u8]) {
-    // The first bpp bytes have no left neighbor; without that branch the main loop vectorizes
+    // The first bpp bytes have no left neighbor; handled apart, they leave the main loop free to vectorize
     for i in 0..bpp {
         let predicted = match t {
             0 | 1 => 0,
@@ -556,81 +550,37 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn header(raster: &Raster, width: u32, height: u32, idat_len: usize, meta: Metadata) -> Vec<u8> {
-    let mut out = Vec::with_capacity(idat_len + raster.plte.len() + 1024);
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    // Bit depth, color type, compression, filter, interlace
-    ihdr.extend_from_slice(&[raster.bit_depth, raster.color_type, 0, 0, 0]);
-    write_chunk(&mut out, b"IHDR", &ihdr);
-
-    let gray = matches!(raster.color_type, COLOR_GRAY | COLOR_GRAY_ALPHA);
-    if let Some(icc) = meta.icc.filter(|icc| icc_matches(icc, gray)) {
-        // Profile name, NUL, compression method
-        let mut iccp = b"ICC Profile\0\0".to_vec();
-        iccp.extend_from_slice(&zlib(icc, BEST_LEVEL));
-        write_chunk(&mut out, b"iCCP", &iccp);
-    }
-    if let Some(exif) = meta.exif {
-        write_chunk(&mut out, b"eXIf", exif);
-    }
-    if let Some(xmp) = meta.xmp {
-        // Keyword, NUL, no compression as XMP requires, method, empty language tag and translation
-        let mut itxt = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
-        itxt.extend_from_slice(xmp);
-        write_chunk(&mut out, b"iTXt", &itxt);
-    }
-    if !raster.plte.is_empty() {
-        write_chunk(&mut out, b"PLTE", &raster.plte);
-    }
-    if !raster.trns.is_empty() {
-        write_chunk(&mut out, b"tRNS", &raster.trns);
-    }
-    out
+fn assemble(head: &[u8], idat: &[u8]) -> Vec<u8> {
+    // Two chunks with 12 bytes each around their data
+    let mut png = Vec::with_capacity(head.len() + idat.len() + 24);
+    png.extend_from_slice(head);
+    write_chunk(&mut png, b"IDAT", &[idat]);
+    write_chunk(&mut png, b"IEND", &[]);
+    png
 }
 
-fn finish(out: &mut Vec<u8>, idat: &[u8]) {
-    write_chunk(out, b"IDAT", idat);
-    write_chunk(out, b"IEND", &[]);
-}
-
-fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[&[u8]]) {
+    let len: usize = data.iter().map(|part| part.len()).sum();
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    let start = out.len();
     out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(kind);
-    crc.update(data);
-    out.extend_from_slice(&crc.finalize().to_be_bytes());
+    for part in data {
+        out.extend_from_slice(part);
+    }
+    let crc = crc32fast::hash(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::decode::decode;
-    use crate::meta::{ROTATED_TIFF, ROTATED_XMP};
-
-    fn gradient(width: u32, height: u32) -> Vec<u8> {
-        (0..width * height)
-            .flat_map(|i| {
-                let (x, y) = (i % width, i / width);
-                [
-                    (x * 255 / width) as u8,
-                    (y * 255 / height) as u8,
-                    ((x + y) % 256) as u8,
-                    255,
-                ]
-            })
-            .collect()
-    }
+    use crate::fixtures::{assert_has_rotated_metadata, gradient, noise, rotated_metadata};
 
     #[test]
     fn lossless_roundtrip_truecolor() {
         for (gray, alpha) in [(false, false), (false, true), (true, false), (true, true)] {
-            let mut src = gradient(37, 23);
+            let mut src = gradient(37, 23, 255);
             for [r, g, b, a] in src.as_chunks_mut::<4>().0 {
                 if alpha {
                     *a = (*g).max(1);
@@ -672,13 +622,8 @@ mod tests {
 
     /// Tiled random blocks, over 40% larger at the trial level than at the best level
     fn tiles(width: u32, height: u32) -> Vec<u8> {
-        let mut state = 5u32;
-        let tile: Vec<u8> = (0..16 * 16)
-            .map(|_| {
-                state = state.wrapping_mul(1103515245).wrapping_add(12345) & 0x7fff_ffff;
-                ((state >> 16) % 8) as u8 * 36
-            })
-            .collect();
+        let mut noise = noise();
+        let tile: Vec<u8> = (0..16 * 16).map(|_| noise() % 8 * 36).collect();
         (0..width * height)
             .flat_map(|i| {
                 let v = tile[((i / width % 16) * 16 + i % width % 16) as usize];
@@ -691,7 +636,7 @@ mod tests {
     fn lossless_search_settles_within_cap() {
         let job = PngJob::new(480, 360, tiles(480, 360), 256, 1.0, Metadata::default());
         let best = job.encode(100, Effort::Final).unwrap();
-        // A cap of 0 yields the trial, too large for HOPELESS_MARGIN to let the checks below pass
+        // A cap of 0 yields the trial; beyond HOPELESS_MARGIN, the checks below rely on COMPRESSIBLE_RATIO
         let estimate = job.encode(100, Effort::Search { cap: 0 }).unwrap();
         assert!(estimate.len() as f64 > best.len() as f64 * HOPELESS_MARGIN);
 
@@ -703,7 +648,7 @@ mod tests {
 
     #[test]
     fn lossy_respects_max_colors() {
-        let src = gradient(64, 64);
+        let src = gradient(64, 64, 255);
         let png = PngJob::new(64, 64, src, 16, 0.0, Metadata::default())
             .encode(80, Effort::Final)
             .unwrap();
@@ -713,24 +658,27 @@ mod tests {
     }
 
     #[test]
-    fn refine_keeps_the_winning_filter_when_a_lower_quality_finishes_last() {
-        let src = gradient(128, 96);
+    fn finalizing_reuses_the_best_probe_when_a_lower_quality_finishes_last() {
+        let src = gradient(128, 96, 255);
         let job = PngJob::new(128, 96, src, 256, 1.0, Metadata::default());
         let probe = Effort::Search { cap: u64::MAX };
-        let winner = job.encode(80, probe).unwrap();
+        let searched = job.encode(80, probe).unwrap();
         job.encode(30, probe).unwrap();
         assert_eq!(
             job.probes.lock().unwrap().best.as_ref().unwrap().quality,
             80
         );
-        let refined = job.refine(80, winner).unwrap();
-        assert_eq!(refined, job.encode(80, Effort::Final).unwrap());
-        decode(&refined, 1).unwrap();
+        let cached = job.encode(80, Effort::Final).unwrap();
+        assert!(job.probes.lock().unwrap().best.is_none());
+        assert!(cached.len() <= searched.len());
+        assert_eq!(cached, job.encode(80, Effort::Final).unwrap());
+        decode(&cached, 1).unwrap();
     }
 
     #[test]
     fn over_limit_probes_reuse_both_ends_regardless_of_order() {
-        let job = PngJob::new(64, 48, gradient(64, 48), 256, 1.0, Metadata::default());
+        let src = gradient(64, 48, 255);
+        let job = PngJob::new(64, 48, src, 256, 1.0, Metadata::default());
         for q in [70, 80, 60, 99, 75] {
             job.encode(q, Effort::Search { cap: 0 }).unwrap();
         }
@@ -744,15 +692,15 @@ mod tests {
 
     #[test]
     fn dither_off_recomputes_quantization() {
-        let src = gradient(64, 64);
+        let src = gradient(64, 64, 255);
         let mut job = PngJob::new(64, 64, src.clone(), 256, 1.0, Metadata::default());
         let probe = Effort::Search { cap: u64::MAX };
         job.encode(50, probe).unwrap();
         job.encode(60, Effort::Search { cap: 0 }).unwrap();
         job.disable_dither();
         assert!(job.probes.lock().unwrap().over.is_empty());
-        let searched = job.encode(50, probe).unwrap();
-        let after = job.refine(50, searched).unwrap();
+        job.encode(50, probe).unwrap();
+        let after = job.encode(50, Effort::Final).unwrap();
         let fresh = PngJob::new(64, 64, src, 256, 0.0, Metadata::default())
             .encode(50, Effort::Final)
             .unwrap();
@@ -761,18 +709,9 @@ mod tests {
 
     #[test]
     fn writes_metadata() {
-        let meta = Metadata {
-            icc: None,
-            exif: Some(ROTATED_TIFF),
-            xmp: Some(ROTATED_XMP),
-        };
-        let job = PngJob::new(8, 4, gradient(8, 4), 256, 1.0, meta);
+        let job = PngJob::new(8, 4, gradient(8, 4, 255), 256, 1.0, rotated_metadata());
         for quality in [100, 50] {
-            // Reading it back rotates it, so EXIF was written
-            let out = decode(&job.encode(quality, Effort::Final).unwrap(), 1).unwrap();
-            assert_eq!((out.width, out.height), (4, 8));
-            assert!(out.exif.is_some());
-            assert!(out.xmp.is_some());
+            assert_has_rotated_metadata(&job.encode(quality, Effort::Final).unwrap());
         }
     }
 }

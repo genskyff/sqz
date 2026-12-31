@@ -1,32 +1,27 @@
 use anyhow::{Result, anyhow};
-use zenwebp::{EncodeRequest, LosslessConfig, LossyConfig, PixelLayout};
+use zenwebp::{EncodeRequest, EncoderConfig, ImageMetadata, PixelLayout};
 
 use super::{icc_matches, is_opaque};
-use crate::decode::Pixels;
+use crate::decode::{Pixels, map_pixels};
 use crate::meta::Metadata;
 
-pub struct WebpJob<'a> {
+pub struct WebpJob {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
     layout: PixelLayout,
-    meta: Metadata<'a>,
+    meta: Metadata,
 }
 
-impl<'a> WebpJob<'a> {
-    pub fn new(width: u32, height: u32, pixels: Pixels, meta: Metadata<'a>) -> Self {
+impl WebpJob {
+    pub fn new(width: u32, height: u32, pixels: Pixels, meta: Metadata) -> Self {
         // The encoder stores an alpha channel whenever it is given one
         let (pixels, layout) = match pixels {
             Pixels::Rgb(rgb) => (rgb, PixelLayout::Rgb8),
-            Pixels::Rgba(rgba) if is_opaque(&rgba) => {
-                let rgb = rgba
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|&[r, g, b, _]| [r, g, b])
-                    .collect();
-                (rgb, PixelLayout::Rgb8)
-            }
+            Pixels::Rgba(rgba) if is_opaque(&rgba) => (
+                map_pixels(&rgba, |[r, g, b, _]| [r, g, b]),
+                PixelLayout::Rgb8,
+            ),
             Pixels::Rgba(rgba) => (rgba, PixelLayout::Rgba8),
         };
         Self {
@@ -42,33 +37,21 @@ impl<'a> WebpJob<'a> {
     }
 
     pub fn encode(&self, quality: u8) -> Result<Vec<u8>> {
-        let config = LossyConfig::new().with_quality(f32::from(quality));
-        let request =
-            EncodeRequest::lossy(&config, &self.pixels, self.layout, self.width, self.height);
-        self.finish(request)
+        self.run(EncoderConfig::new_lossy().with_quality(f32::from(quality)))
     }
 
     pub fn lossless(&self) -> Result<Vec<u8>> {
-        let config = LosslessConfig::new();
-        let request =
-            EncodeRequest::lossless(&config, &self.pixels, self.layout, self.width, self.height);
-        self.finish(request)
+        self.run(EncoderConfig::new_lossless())
     }
 
-    fn finish<'r>(&self, mut request: EncodeRequest<'r>) -> Result<Vec<u8>>
-    where
-        'a: 'r,
-    {
-        if let Some(icc) = self.meta.icc {
-            request = request.with_icc_profile(icc);
-        }
-        if let Some(exif) = self.meta.exif {
-            request = request.with_exif(exif);
-        }
-        if let Some(xmp) = self.meta.xmp {
-            request = request.with_xmp(xmp);
-        }
-        request
+    fn run(&self, config: EncoderConfig) -> Result<Vec<u8>> {
+        let meta = ImageMetadata {
+            icc_profile: self.meta.icc.as_deref(),
+            exif: self.meta.exif.as_deref(),
+            xmp: self.meta.xmp.as_deref(),
+        };
+        EncodeRequest::new(&config, &self.pixels, self.layout, self.width, self.height)
+            .with_metadata(meta)
             .encode()
             .map_err(|e| anyhow!("cannot encode WebP: {e}"))
     }
@@ -78,21 +61,7 @@ impl<'a> WebpJob<'a> {
 mod tests {
     use super::*;
     use crate::decode::{InputFormat, decode, sniff};
-    use crate::meta::{ROTATED_TIFF, ROTATED_XMP};
-
-    fn gradient(width: u32, height: u32, alpha: u8) -> Vec<u8> {
-        (0..width * height)
-            .flat_map(|i| {
-                let (x, y) = (i % width, i / width);
-                [
-                    (x * 255 / width) as u8,
-                    (y * 255 / height) as u8,
-                    128,
-                    alpha,
-                ]
-            })
-            .collect()
-    }
+    use crate::fixtures::{assert_has_rotated_metadata, gradient, rotated_metadata};
 
     #[test]
     fn roundtrip_keeps_size_and_alpha() {
@@ -135,18 +104,9 @@ mod tests {
 
     #[test]
     fn writes_metadata() {
-        let meta = Metadata {
-            icc: None,
-            exif: Some(ROTATED_TIFF),
-            xmp: Some(ROTATED_XMP),
-        };
-        let job = WebpJob::new(8, 4, Pixels::Rgba(gradient(8, 4, 255)), meta);
-        for webp in [job.encode(80).unwrap(), job.lossless().unwrap()] {
-            // Reading it back rotates it, so EXIF was written
-            let out = decode(&webp, 1).unwrap();
-            assert_eq!((out.width, out.height), (4, 8));
-            assert!(out.exif.is_some());
-            assert!(out.xmp.is_some());
-        }
+        let pixels = Pixels::Rgba(gradient(8, 4, 255));
+        let job = WebpJob::new(8, 4, pixels, rotated_metadata());
+        assert_has_rotated_metadata(&job.encode(80).unwrap());
+        assert_has_rotated_metadata(&job.lossless().unwrap());
     }
 }

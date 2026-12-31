@@ -2,20 +2,12 @@ use std::ops::RangeInclusive;
 
 use anyhow::Result;
 
-pub enum Fit {
-    Found {
-        quality: u8,
-        data: Vec<u8>,
-    },
-    /// With the smallest result tried
-    Unreachable {
-        quality: u8,
-        data: Vec<u8>,
-    },
-}
-
+#[derive(Debug, PartialEq)]
 pub struct SearchResult {
-    pub fit: Fit,
+    /// Whether the data is within the cap; if not, it is the smallest result tried
+    pub fits: bool,
+    pub quality: u8,
+    pub data: Vec<u8>,
     pub tries: u32,
     /// (quality, estimated size) in the order tried
     pub probes: Vec<(u8, usize)>,
@@ -48,7 +40,6 @@ pub fn fit_size(
     lookahead: bool,
     mut encode: impl FnMut(&[u8]) -> Result<Vec<Vec<u8>>>,
 ) -> Result<SearchResult> {
-    let lo = lo.min(hi);
     // Adjacent or equal bounds repeat a quality
     let mut first = match order {
         Order::Floor => vec![lo],
@@ -56,27 +47,27 @@ pub fn fit_size(
         Order::Interpolate | Order::Ceiling | Order::SplitCeiling { parallel: false } => vec![hi],
     };
     first.dedup();
-    let mut search = Search::new(&mut encode, cap, lookahead);
+    let mut search = Search::new(&mut encode, lo, hi, cap, lookahead);
     search.batch(&first)?;
 
     match order {
-        Order::Interpolate => search.interpolate(lo, hi)?,
+        Order::Interpolate => search.interpolate()?,
         Order::Floor => {
             // If the floor does not fit, nothing does
             if let Some((_, data)) = &search.best {
                 if cap as f64 <= data.len() as f64 * GALLOP_RATIO {
-                    search.gallop(hi)?;
+                    search.gallop()?;
                 }
-                search.bisect(lo, hi)?;
+                search.bisect()?;
             }
         }
         Order::SplitCeiling { parallel: false } if search.best.is_none() && lo < hi => {
             if search.probe(lo, [None; 2])? && hi - lo > 1 {
                 search.probe(hi - 1, [None; 2])?;
-                search.bisect(lo, hi)?;
+                search.bisect()?;
             }
         }
-        Order::Ceiling | Order::SplitCeiling { .. } => search.bisect(lo, hi)?,
+        Order::Ceiling | Order::SplitCeiling { .. } => search.bisect()?,
     }
     Ok(search.finish())
 }
@@ -90,79 +81,64 @@ pub fn climb(
     lookahead: bool,
     ready: Vec<Sample>,
     mut encode: impl FnMut(&[u8]) -> Result<Vec<Vec<u8>>>,
-) -> Result<(u8, Vec<u8>, u32)> {
-    let mut search = Search::new(&mut encode, cap, lookahead);
+) -> Result<SearchResult> {
+    let mut search = Search::new(&mut encode, quality, hi, cap, lookahead);
     search.ahead = ready;
     search.record(quality, data);
-    search.gallop(hi)?;
-    search.bisect(quality, hi)?;
-    let tries = search.tries;
-    match search.finish().fit {
-        Fit::Found { quality, data } => Ok((quality, data, tries)),
-        Fit::Unreachable { .. } => unreachable!("the starting quality fits"),
-    }
+    search.gallop()?;
+    search.bisect()?;
+    Ok(search.finish())
 }
 
-/// The qualities [`climb`] tries first, for callers to encode ahead
+/// The qualities [`climb`] tries first from a `quality` below `hi`, for callers to encode ahead
 pub fn climb_start(quality: u8, hi: u8) -> Vec<u8> {
-    let mut start = Vec::new();
-    if quality < hi {
-        start.push(quality + 1);
-        if quality + 1 < hi {
-            start.push(quality.saturating_add(3).min(hi));
-        }
-    }
+    let mut start = vec![quality + 1, (quality + 3).min(hi)];
+    start.dedup();
     start
 }
 
 /// Retests high qualities from the top, as [`climb`] can miss them when sizes are not monotonic
-///
-/// `gap` is the ratio of estimated to final size
 pub fn retest_top(
     candidates: RangeInclusive<u8>,
-    above: Option<u8>,
     cap: u64,
-    gap: f64,
+    overestimate: f64,
     probes: &[(u8, usize)],
     ready: &mut Vec<Sample>,
     mut encode: impl FnMut(u8) -> Result<Vec<u8>>,
-) -> Result<Option<(u8, Vec<u8>)>> {
+) -> Result<Option<Sample>> {
     for q in candidates.rev() {
-        if above.is_some_and(|a| q <= a) {
-            continue;
-        }
         let estimate = probes
             .iter()
             .rev()
             .filter(|(p, _)| *p >= q)
             .min_by_key(|(p, _)| *p)
             .map(|&(_, size)| size);
-        if estimate.is_none_or(|size| size as f64 / gap > cap as f64 * RETEST_MARGIN) {
+        if estimate.is_none_or(|size| size as f64 / overestimate > cap as f64 * RETEST_MARGIN) {
             continue;
         }
-        let i = match ready.iter().position(|(p, _)| *p == q) {
-            Some(i) => i,
-            None => {
-                ready.push((q, encode(q)?));
-                ready.len() - 1
-            }
+        let data = match ready.iter().position(|(p, _)| *p == q) {
+            Some(i) => ready.swap_remove(i).1,
+            None => encode(q)?,
         };
-        if ready[i].1.len() as u64 <= cap {
-            return Ok(Some(ready.swap_remove(i)));
+        if data.len() as u64 <= cap {
+            return Ok(Some((q, data)));
         }
+        ready.push((q, data));
     }
     Ok(None)
 }
 
-type Sample = (u8, Vec<u8>);
+pub type Sample = (u8, Vec<u8>);
 /// Returns one result per quality, in order
 type Encode<'a> = &'a mut dyn FnMut(&[u8]) -> Result<Vec<Vec<u8>>>;
 
 struct Search<'a> {
     encode: Encode<'a>,
+    /// The qualities from `low` to `high` are not ruled out yet
+    low: i32,
+    high: i32,
     cap: u64,
     lookahead: bool,
-    /// Encoded ahead of their turn
     ahead: Vec<Sample>,
     tries: u32,
     probes: Vec<(u8, usize)>,
@@ -173,9 +149,11 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    fn new(encode: Encode<'a>, cap: u64, lookahead: bool) -> Self {
+    fn new(encode: Encode<'a>, lo: u8, hi: u8, cap: u64, lookahead: bool) -> Self {
         Self {
             encode,
+            low: i32::from(lo),
+            high: i32::from(hi),
             cap,
             lookahead,
             ahead: Vec::new(),
@@ -189,11 +167,12 @@ impl<'a> Search<'a> {
     fn record(&mut self, q: u8, data: Vec<u8>) -> bool {
         self.probes.push((q, data.len()));
         let fits = data.len() as u64 <= self.cap;
-        if fits {
-            if self.best.as_ref().is_none_or(|(b, _)| q > *b) {
-                self.best = Some((q, data));
-            }
-        } else if self.fail.as_ref().is_none_or(|(f, _)| q < *f) {
+        let at = i32::from(q);
+        if fits && at >= self.low {
+            self.low = at + 1;
+            self.best = Some((q, data));
+        } else if !fits && at <= self.high {
+            self.high = at - 1;
             self.fail = Some((q, data));
         }
         fits
@@ -212,9 +191,8 @@ impl<'a> Search<'a> {
         let data = match self.ahead.iter().position(|(a, _)| *a == q) {
             Some(i) => self.ahead.swap_remove(i).1,
             None => {
-                // Keep results that can still be of use
-                let (l, h) = self.untested(0, 100);
-                self.ahead.retain(|(a, _)| (l..=h).contains(&i32::from(*a)));
+                let open = self.low..=self.high;
+                self.ahead.retain(|(a, _)| open.contains(&i32::from(*a)));
                 let mut batch = vec![q];
                 if self.lookahead {
                     batch.extend(
@@ -233,33 +211,16 @@ impl<'a> Search<'a> {
         Ok(self.record(q, data))
     }
 
-    /// Bounds between the best that fits and the lowest that does not, within [floor, ceiling]
-    fn untested(&self, floor: u8, ceiling: u8) -> (i32, i32) {
-        let low = self
-            .best
-            .as_ref()
-            .map_or(i32::from(floor), |(b, _)| i32::from(*b) + 1);
-        let high = self
-            .fail
-            .as_ref()
-            .map_or(i32::from(ceiling), |(f, _)| i32::from(*f) - 1);
-        (low, high)
-    }
-
-    fn bisect(&mut self, floor: u8, ceiling: u8) -> Result<()> {
-        let (mut l, mut h) = self.untested(floor, ceiling);
-        while let Some(mid) = midpoint(l, h) {
+    fn bisect(&mut self) -> Result<()> {
+        while let Some(mid) = midpoint(self.low, self.high) {
             let m = i32::from(mid);
-            if self.probe(mid, [midpoint(m + 1, h), midpoint(l, m - 1)])? {
-                l = m + 1;
-            } else {
-                h = m - 1;
-            }
+            let next = [midpoint(m + 1, self.high), midpoint(self.low, m - 1)];
+            self.probe(mid, next)?;
         }
         Ok(())
     }
 
-    /// Log size is roughly linear; if only one side moves, use the slope of the last two probes
+    /// Log size is almost linear locally; if only one side moves, use the slope of the last two probes
     fn estimate(&self, slow: bool) -> Option<i32> {
         let (lo, good) = self.best.as_ref()?;
         let (hi, bad) = self.fail.as_ref()?;
@@ -271,10 +232,10 @@ impl<'a> Search<'a> {
         Some((f64::from(x) + (f64::from(y) - f64::from(x)) * t).round() as i32)
     }
 
-    fn interpolate(&mut self, floor: u8, ceiling: u8) -> Result<()> {
+    fn interpolate(&mut self) -> Result<()> {
         let mut slow = 0;
-        let (mut l, mut h) = self.untested(floor, ceiling);
-        while let Some(mid) = midpoint(l, h) {
+        while let Some(mid) = midpoint(self.low, self.high) {
+            let (l, h) = (self.low, self.high);
             let mut batch = Vec::with_capacity(3);
             if let Some(q) = self.estimate(slow > 0) {
                 let q = q.clamp(l, h);
@@ -291,34 +252,28 @@ impl<'a> Search<'a> {
                 }
             }
             self.batch(&batch)?;
-            let previous = h - l + 1;
-            (l, h) = self.untested(floor, ceiling);
-            // Three rounds in a row that each rule out less than a quarter fall back to bisection
-            if 4 * (h - l + 1) > 3 * previous {
+            // Fall back to bisection after three rounds in a row that each rule out less than a quarter
+            if 4 * (self.high - self.low + 1) > 3 * (h - l + 1) {
                 slow += 1;
             } else {
                 slow = 0;
             }
             if slow == 3 {
-                return self.bisect(floor, ceiling);
+                return self.bisect();
             }
         }
         Ok(())
     }
 
-    fn gallop(&mut self, ceiling: u8) -> Result<()> {
+    fn gallop(&mut self) -> Result<()> {
         let mut step = 1;
-        while let Some((best, _)) = &self.best {
-            let (_, high) = self.untested(*best, ceiling);
-            let best = i32::from(*best);
-            if best >= high {
-                break;
-            }
-            let q = (best + step).min(high);
-            // A fit doubles the step again, a miss leaves the caller to bisect (best, q)
+        while self.low <= self.high {
+            let (low, high) = (self.low, self.high);
+            let q = (low - 1 + step).min(high);
+            // A fit doubles the step again, a miss leaves the caller to bisect below q
             let next = [
                 (q < high).then(|| (q + step * 2).min(high) as u8),
-                midpoint(best + 1, q - 1),
+                midpoint(low, q - 1),
             ];
             if !self.probe(q as u8, next)? {
                 break;
@@ -329,13 +284,15 @@ impl<'a> Search<'a> {
     }
 
     fn finish(self) -> SearchResult {
-        let fit = match (self.best, self.fail) {
-            (Some((quality, data)), _) => Fit::Found { quality, data },
-            (None, Some((quality, data))) => Fit::Unreachable { quality, data },
-            (None, None) => unreachable!("at least one quality was encoded"),
-        };
+        let fits = self.best.is_some();
+        let (quality, data) = self
+            .best
+            .or(self.fail)
+            .expect("at least one quality was encoded");
         SearchResult {
-            fit,
+            fits,
+            quality,
+            data,
             tries: self.tries,
             probes: self.probes,
         }
@@ -361,17 +318,12 @@ mod tests {
         Ok(qs.iter().copied().map(linear).collect())
     }
 
-    fn found(r: &SearchResult) -> Option<u8> {
-        match r.fit {
-            Fit::Found { quality, .. } => Some(quality),
-            Fit::Unreachable { .. } => None,
-        }
+    fn sized(size: impl Fn(u8) -> usize) -> impl Fn(&[u8]) -> Result<Vec<Vec<u8>>> {
+        move |qs| Ok(qs.iter().map(|&q| vec![0; size(q)]).collect())
     }
 
-    fn size_of(r: &SearchResult) -> usize {
-        match &r.fit {
-            Fit::Found { data, .. } | Fit::Unreachable { data, .. } => data.len(),
-        }
+    fn found(r: &SearchResult) -> Option<u8> {
+        r.fits.then_some(r.quality)
     }
 
     #[test]
@@ -383,7 +335,7 @@ mod tests {
     #[test]
     fn ceiling_unreachable_bisects_down_to_floor() {
         let r = fit_size(1, 95, 5, Order::Ceiling, false, single).unwrap();
-        assert_eq!((found(&r), r.tries, size_of(&r)), (None, 7, 10));
+        assert_eq!((found(&r), r.tries, r.data.len()), (None, 7, 10));
     }
 
     #[test]
@@ -417,13 +369,8 @@ mod tests {
 
     #[test]
     fn interpolation_falls_back_on_a_plateau() {
-        let r = fit_size(1, 95, 10, Order::Interpolate, false, |qs| {
-            Ok(qs
-                .iter()
-                .map(|&q| vec![0; if q < 90 { 10 } else { 1000 }])
-                .collect())
-        })
-        .unwrap();
+        let plateau = sized(|q| if q < 90 { 10 } else { 1000 });
+        let r = fit_size(1, 95, 10, Order::Interpolate, false, plateau).unwrap();
         assert_eq!(found(&r), Some(89));
         assert!(r.tries <= 10);
     }
@@ -447,7 +394,7 @@ mod tests {
     #[test]
     fn sequential_split_stops_when_floor_fails() {
         let r = fit_size(1, 100, 5, SEQUENTIAL, false, single).unwrap();
-        assert_eq!((found(&r), r.tries, size_of(&r)), (None, 2, 10));
+        assert_eq!((found(&r), r.tries, r.data.len()), (None, 2, 10));
     }
 
     #[test]
@@ -462,7 +409,7 @@ mod tests {
     #[test]
     fn floor_fails_in_one_try() {
         let r = fit_size(1, 95, 5, Order::Floor, false, single).unwrap();
-        assert_eq!((found(&r), r.tries, size_of(&r)), (None, 1, 10));
+        assert_eq!((found(&r), r.tries, r.data.len()), (None, 1, 10));
     }
 
     #[test]
@@ -515,41 +462,28 @@ mod tests {
     fn unreachable_returns_smallest() {
         for order in [Order::Ceiling, Order::Interpolate, PARALLEL, SEQUENTIAL] {
             let r = fit_size(10, 95, 50, order, false, single).unwrap();
-            match r.fit {
-                Fit::Unreachable { quality, data } => {
-                    assert_eq!((quality, data.len()), (10, 100), "{order:?}")
-                }
-                Fit::Found { .. } => panic!("{order:?} should not fit"),
-            }
+            assert_eq!(
+                (found(&r), r.quality, r.data.len()),
+                (None, 10, 100),
+                "{order:?}"
+            );
         }
     }
 
     #[test]
     fn zero_lower_bound_does_not_underflow() {
-        let r = fit_size(0, 0, 1, Order::Ceiling, false, |qs| {
-            Ok(qs.iter().map(|_| vec![0; 5]).collect())
-        })
-        .unwrap();
-        assert!(matches!(r.fit, Fit::Unreachable { quality: 0, .. }));
-        assert_eq!(r.tries, 1);
+        let r = fit_size(0, 0, 1, Order::Ceiling, false, sized(|_| 5)).unwrap();
+        assert_eq!((found(&r), r.quality, r.tries), (None, 0, 1));
         let r = fit_size(0, 100, 0, Order::Ceiling, false, single).unwrap();
         assert_eq!(found(&r), Some(0));
     }
 
     #[test]
     fn never_returns_oversized_on_non_monotonic_sizes() {
-        let bumpy = |qs: &[u8]| {
-            Ok(qs
-                .iter()
-                .map(|&q| vec![0; if q == 60 { 100 } else { usize::from(q) * 10 }])
-                .collect())
-        };
+        let bumpy = sized(|q| if q == 60 { 100 } else { usize::from(q) * 10 });
         for order in [Order::Ceiling, Order::Interpolate] {
-            let r = fit_size(1, 95, 450, order, false, bumpy).unwrap();
-            match r.fit {
-                Fit::Found { data, .. } => assert!(data.len() <= 450),
-                Fit::Unreachable { .. } => panic!("should fit"),
-            }
+            let r = fit_size(1, 95, 450, order, false, &bumpy).unwrap();
+            assert!(r.fits && r.data.len() <= 450);
         }
     }
 
@@ -562,35 +496,32 @@ mod tests {
 
     #[test]
     fn climb_finds_higher_quality_that_fits() {
-        let (q, data, tries) = climb(40, linear(40), 95, 555, false, vec![], single).unwrap();
-        assert_eq!((q, data.len()), (55, 550));
+        let r = climb(40, linear(40), 95, 555, false, vec![], single).unwrap();
         // Gallops to 41, 43, 47, 55 and 71, then bisects 56..=70 in 4 tries
-        assert_eq!(tries, 9);
+        assert_eq!((found(&r), r.data.len(), r.tries), (Some(55), 550, 9));
     }
 
     #[test]
     fn climb_stops_at_ceiling() {
-        let (q, _, tries) = climb(90, linear(90), 95, 10_000, false, vec![], single).unwrap();
-        assert_eq!(q, 95);
-        assert!(tries <= 3);
-        let (q, _, tries) = climb(95, linear(95), 95, 10_000, false, vec![], single).unwrap();
-        assert_eq!((q, tries), (95, 0));
+        let r = climb(90, linear(90), 95, 10_000, false, vec![], single).unwrap();
+        assert_eq!(found(&r), Some(95));
+        assert!(r.tries <= 3);
+        let r = climb(95, linear(95), 95, 10_000, false, vec![], single).unwrap();
+        assert_eq!((found(&r), r.tries), (Some(95), 0));
     }
 
     #[test]
     fn climb_reuses_prepared_and_retested_finals() {
         let mut ready = vec![(41, linear(41)), (43, linear(43))];
-        let hit = retest_top(47..=47, Some(40), 460, 1.0, &[(47, 470)], &mut ready, |q| {
-            Ok(linear(q))
-        })
-        .unwrap();
+        let retested = |q| Ok(linear(q));
+        let hit = retest_top(47..=47, 460, 1.0, &[(47, 470)], &mut ready, retested).unwrap();
         assert!(hit.is_none());
-        let (q, _, _) = climb(40, linear(40), 47, 460, true, ready, |qs| {
+        let r = climb(40, linear(40), 47, 460, true, ready, |qs| {
             assert!(qs.iter().all(|q| ![41, 43, 47].contains(q)));
             single(qs)
         })
         .unwrap();
-        assert_eq!(q, 46);
+        assert_eq!(found(&r), Some(46));
     }
 
     /// Like a screenshot with a palette, whose final sizes are smaller at both ends
@@ -604,124 +535,71 @@ mod tests {
         vec![0; size]
     }
 
-    fn u_finals(qs: &[u8]) -> Result<Vec<Vec<u8>>> {
-        Ok(qs.iter().copied().map(u_final).collect())
-    }
-
-    fn u_estimate(qs: &[u8]) -> Result<Vec<Vec<u8>>> {
-        Ok(qs
-            .iter()
-            .map(|&q| vec![0; u_final(q).len() * 6 / 5])
-            .collect())
+    fn retest(
+        candidates: RangeInclusive<u8>,
+        cap: u64,
+        overestimate: f64,
+        probes: &[(u8, usize)],
+    ) -> (Option<u8>, Vec<u8>) {
+        let mut encoded = Vec::new();
+        let hit = retest_top(candidates, cap, overestimate, probes, &mut vec![], |q| {
+            encoded.push(q);
+            Ok(u_final(q))
+        })
+        .unwrap();
+        assert!(hit.iter().all(|(q, data)| *data == u_final(*q)));
+        (hit.map(|(q, _)| q), encoded)
     }
 
     #[test]
     fn retest_reaches_top_candidate_misjudged_by_estimate() {
         let cap = 7_168;
-        let r = fit_size(1, 100, cap, PARALLEL, false, u_estimate).unwrap();
-        let Fit::Unreachable { quality, .. } = r.fit else {
-            panic!("the estimates should not fit");
-        };
-        assert_eq!(quality, 1);
-        let (q, _, _) = climb(1, u_final(1), 99, cap, false, vec![], u_finals).unwrap();
-        assert_eq!(q, 3, "galloping stops at the peak at q4");
-
-        let mut tries = 0;
-        let hit = retest_top(99..=100, Some(q), cap, 1.0, &r.probes, &mut vec![], |q| {
-            tries += 1;
-            Ok(u_final(q))
-        })
-        .unwrap();
-        assert_eq!(hit.map(|(q, d)| (q, d.len())), Some((99, 7_160)));
-        assert_eq!(
-            tries, 2,
-            "q100 comes first and does not fit at 7172, then q99"
-        );
+        let estimate = sized(|q| u_final(q).len() * 6 / 5);
+        let r = fit_size(1, 100, cap, PARALLEL, false, estimate).unwrap();
+        assert_eq!((found(&r), r.quality), (None, 1));
+        let finals = sized(|q| u_final(q).len());
+        let climbed = climb(1, u_final(1), 99, cap, false, vec![], finals).unwrap();
+        // Galloping stops at the peak at q4
+        assert_eq!(found(&climbed), Some(3));
+        // q100 comes first and does not fit at 7172
+        let (hit, encoded) = retest(99..=100, cap, 1.0, &r.probes);
+        assert_eq!((hit, encoded), (Some(99), vec![100, 99]));
     }
 
     #[test]
     fn retest_prefers_lossless_when_it_fits() {
         let probes = [(100, 8_606), (99, 8_592)];
-        let hit = retest_top(99..=100, Some(99), 7_680, 1.0, &probes, &mut vec![], |q| {
-            Ok(u_final(q))
-        })
-        .unwrap();
-        assert_eq!(hit.map(|(q, _)| q), Some(100));
+        let (hit, encoded) = retest(99..=100, 7_680, 1.0, &probes);
+        assert_eq!((hit, encoded), (Some(100), vec![100]));
     }
 
     #[test]
     fn retest_skips_estimates_far_above_cap() {
         let probes = [(100, 50_000), (99, 20_000)];
-        let hit = retest_top(
-            99..=100,
-            None,
-            7_168,
-            1.0,
-            &probes,
-            &mut vec![],
-            |_| -> Result<Vec<u8>> { panic!("estimates far above the cap must not be encoded") },
-        )
-        .unwrap();
-        assert!(hit.is_none());
+        assert_eq!(retest(99..=100, 7_168, 1.0, &probes), (None, vec![]));
     }
 
     #[test]
-    fn retest_scales_estimates_by_measured_gap() {
+    fn retest_corrects_overestimated_sizes() {
         // Estimates 50% above the final sizes, beyond RETEST_MARGIN
         let probes = [(100, 10_758), (99, 10_740)];
-        let hit = retest_top(
-            99..=100,
-            None,
-            7_168,
-            1.0,
-            &probes,
-            &mut vec![],
-            |_| -> Result<Vec<u8>> { panic!("estimates far above the cap must not be encoded") },
-        )
-        .unwrap();
-        assert!(hit.is_none());
-        let hit = retest_top(99..=100, None, 7_168, 1.5, &probes, &mut vec![], |q| {
-            Ok(u_final(q))
-        })
-        .unwrap();
-        assert_eq!(hit.map(|(q, _)| q), Some(99));
+        assert_eq!(retest(99..=100, 7_168, 1.0, &probes), (None, vec![]));
+        let (hit, encoded) = retest(99..=100, 7_168, 1.5, &probes);
+        assert_eq!((hit, encoded), (Some(99), vec![100, 99]));
     }
 
     #[test]
     fn retest_borrows_estimate_for_untested_quality() {
         let probes = [(100, 8_606), (1, 8_146)];
-        let mut tested = Vec::new();
-        let hit = retest_top(99..=100, None, 7_168, 1.0, &probes, &mut vec![], |q| {
-            tested.push(q);
-            Ok(u_final(q))
-        })
-        .unwrap();
-        assert_eq!(tested, [100, 99]);
-        assert_eq!(hit.map(|(q, _)| q), Some(99));
+        let (hit, encoded) = retest(99..=100, 7_168, 1.0, &probes);
+        assert_eq!((hit, encoded), (Some(99), vec![100, 99]));
     }
 
     #[test]
-    fn retest_respects_candidates_and_above() {
-        let probes = [(100, 7_000)];
-        let hit = retest_top(100..=100, None, 7_168, 1.0, &probes, &mut vec![], |q| {
-            Ok(u_final(q))
-        })
-        .unwrap();
-        assert!(
-            hit.is_none(),
-            "q99 is not a candidate, and q100 does not fit at 7172"
-        );
-        let hit = retest_top(
-            99..=100,
-            Some(100),
-            10_000,
-            1.0,
-            &probes,
-            &mut vec![],
-            |_| -> Result<Vec<u8>> { panic!("the highest quality must not be retested") },
-        )
-        .unwrap();
-        assert!(hit.is_none());
+    fn retest_respects_candidates() {
+        // q99 would fit but is not a candidate, and q100 does not fit at 7172
+        let (hit, encoded) = retest(100..=100, 7_168, 1.0, &[(100, 7_000)]);
+        assert_eq!((hit, encoded), (None, vec![100]));
     }
 
     #[test]
@@ -729,10 +607,8 @@ mod tests {
         fn check(encode: impl Fn(&[u8]) -> Result<Vec<Vec<u8>>>) {
             for cap in [5, 25, 95, 333, 555, 949, 10_000] {
                 for order in [Order::Ceiling, PARALLEL, SEQUENTIAL, Order::Floor] {
-                    let [plain, ahead] = [false, true].map(|lookahead| {
-                        let r = fit_size(1, 95, cap, order, lookahead, &encode).unwrap();
-                        (found(&r), size_of(&r), r.tries, r.probes)
-                    });
+                    let [plain, ahead] = [false, true]
+                        .map(|lookahead| fit_size(1, 95, cap, order, lookahead, &encode).unwrap());
                     assert_eq!(plain, ahead, "{order:?} {cap}");
                 }
                 for start in [1, 9, 33] {
@@ -748,16 +624,13 @@ mod tests {
             }
         }
         check(single);
-        check(|qs| {
-            let size = |q: u8| {
-                if q.is_multiple_of(7) {
-                    100
-                } else {
-                    usize::from(q) * 10
-                }
-            };
-            Ok(qs.iter().map(|&q| vec![0; size(q)]).collect())
-        });
+        check(sized(|q| {
+            if q.is_multiple_of(7) {
+                100
+            } else {
+                usize::from(q) * 10
+            }
+        }));
     }
 
     #[test]
@@ -784,7 +657,7 @@ mod tests {
 
     #[test]
     fn climb_start_matches_the_first_round() {
-        for (quality, hi) in [(40, 95), (93, 95), (94, 95), (95, 95)] {
+        for (quality, hi) in [(40, 95), (93, 95), (94, 95)] {
             let mut rounds = Vec::new();
             climb(quality, linear(quality), hi, 10_000, true, vec![], |qs| {
                 rounds.push(qs.to_vec());

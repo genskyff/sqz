@@ -5,27 +5,20 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 
 use crate::cli::Cli;
-use crate::decode::{self, InputFormat};
+use crate::decode::{self, Decoded};
 use crate::encode::{Effort, Encoder, OutputFormat};
-use crate::meta::Metadata;
 use crate::plan::{Plan, same_file};
 use crate::report::{PNG_JPEG_HINT, Report, Status, human_size};
-use crate::search::{Fit, Order, climb, climb_start, fit_size, retest_top};
+use crate::search::{Order, Sample, SearchResult, climb, climb_start, fit_size, retest_top};
 
 const DEFAULT_QUALITY: u8 = 75;
 
-fn encode_all(
-    encoder: &Encoder,
-    qualities: &[u8],
-    effort: Effort,
-    parallel: bool,
-) -> Result<Vec<Vec<u8>>> {
-    let encode = |&q: &u8| encoder.encode(q, effort);
-    if parallel {
-        qualities.par_iter().map(encode).collect()
-    } else {
-        qualities.iter().map(encode).collect()
-    }
+/// A search that is not parallel asks for one quality at a time
+fn encode_all(encoder: &Encoder, qualities: &[u8], effort: Effort) -> Result<Vec<Vec<u8>>> {
+    qualities
+        .par_iter()
+        .map(|&q| encoder.encode(q, effort))
+        .collect()
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -36,21 +29,22 @@ pub fn process(cli: &Cli, input: &Path, plan: &Plan, report: &mut Report) -> Res
     (report.input_width, report.input_height) = (Some(decoded.width), Some(decoded.height));
     let resized = cli
         .max_edge
-        .is_some_and(|edge| decoded.shrink_to_edge(edge).is_some());
-    let (width, height) = (decoded.width, decoded.height);
+        .is_some_and(|edge| decoded.shrink_to_edge(edge));
+    let Decoded {
+        width,
+        height,
+        pixels,
+        mut meta,
+    } = decoded;
     (report.width, report.height) = (Some(width), Some(height));
 
     // The original cannot replace the result if it has metadata to strip
-    let (strip_icc, strip_exif, strip_xmp) = cli.strips();
-    let strips_metadata = (strip_icc && decoded.icc.is_some())
-        || (strip_exif && decoded.exif.is_some())
-        || (strip_xmp && decoded.xmp.is_some());
-    let meta = Metadata {
-        icc: decoded.icc.as_deref().filter(|_| !strip_icc),
-        exif: decoded.exif.as_deref().filter(|_| !strip_exif),
-        xmp: decoded.xmp.as_deref().filter(|_| !strip_xmp),
-    };
-    let mut encoder = Encoder::new(plan.format, cli, width, height, decoded.pixels, meta);
+    let mut stripped = false;
+    let fields = [&mut meta.icc, &mut meta.exif, &mut meta.xmp];
+    for (strip, field) in cli.strips().into_iter().zip(fields) {
+        stripped |= strip && field.take().is_some();
+    }
+    let mut encoder = Encoder::new(plan.format, cli, width, height, pixels, meta);
 
     let (mut data, mut status) = match cli.max_size {
         None if cli.convert_only => {
@@ -68,13 +62,11 @@ pub fn process(cli: &Cli, input: &Path, plan: &Plan, report: &mut Report) -> Res
             fit_to_cap(cli, plan, &mut encoder, pixels, cap, report)?
         }
     };
-    if report.quality.is_some_and(|q| q < 100) {
-        report.dither = encoder.dither();
-    }
+    report.dither = report.quality.and_then(|q| encoder.dither(q));
 
-    let kept_original = plan.format.same_as(plan.input_format)
+    let kept_original = plan.keeps_format
         && !cli.allow_larger
-        && !strips_metadata
+        && !stripped
         && !resized
         && data.len() >= original.len();
     if kept_original {
@@ -105,162 +97,156 @@ fn fit_to_cap(
     cap: u64,
     report: &mut Report,
 ) -> Result<(Vec<u8>, Status)> {
-    let format = plan.format;
-    let ceiling = cli.quality.unwrap_or(format.size_mode_ceiling());
+    let (floor, ceiling) = plan.format.size_mode_bounds();
+    let ceiling = cli.quality.unwrap_or(ceiling);
     // An explicit low -q wins over the default floor
-    let min_quality = cli
-        .min_quality
-        .unwrap_or(format.size_mode_floor())
-        .min(ceiling);
-    let is_png = matches!(format, OutputFormat::Png);
-    // PNG q100 is lossless and off the size curve of the lossy qualities
-    let split = is_png && ceiling >= 100;
+    let floor = cli.min_quality.unwrap_or(floor).min(ceiling);
     // Several files or a large image are searched serially to limit memory
     let parallel =
         cli.inputs.len() == 1 && pixels <= 16_000_000 && rayon::current_num_threads() >= 3;
-    // If only lossless is allowed, the real size is reported even over the cap
-    let probe = if split && min_quality == 100 {
-        Effort::Final
-    } else {
-        Effort::Search { cap }
-    };
-    let order = if !is_png {
-        Order::Interpolate
-    } else if split {
+    let is_png = plan.format == OutputFormat::Png;
+    let found = if is_png {
         // A PNG within the cap tries lossless alone first, which can save the quantization
-        let loose = plan.input_format == InputFormat::Png
-            && report.input_bytes.is_some_and(|size| size <= cap);
+        let lossless_first =
+            plan.keeps_format && report.input_bytes.is_some_and(|size| size <= cap);
+        fit_png(cli, encoder, floor, ceiling, cap, parallel, lossless_first)?
+    } else {
+        fit_size(floor, ceiling, cap, Order::Interpolate, parallel, |qs| {
+            encode_all(encoder, qs, Effort::Final)
+        })?
+    };
+    report.tries = found.tries;
+    report.quality = Some(found.quality);
+    if found.fits {
+        return Ok((found.data, Status::Ok));
+    }
+    if cli.best_effort {
+        return Ok((found.data, Status::BestEffort));
+    }
+
+    let bytes = found.data.len() as u64;
+    report.status = Status::SizeUnreachable;
+    report.dither = encoder.dither(found.quality);
+    report.output_bytes = Some(bytes);
+    let hint = if is_png {
+        PNG_JPEG_HINT
+    } else {
+        "lower --min-quality"
+    };
+    bail!(
+        "quality {} still takes {}, over the limit of {}; {hint}, or add --best-effort to write the smallest result",
+        found.quality,
+        human_size(bytes),
+        human_size(cap)
+    );
+}
+
+/// Searches by estimates, which are mostly too large, then finalizes the result and raises it if possible
+fn fit_png(
+    cli: &Cli,
+    encoder: &mut Encoder,
+    floor: u8,
+    ceiling: u8,
+    cap: u64,
+    parallel: bool,
+    lossless_first: bool,
+) -> Result<SearchResult> {
+    // q100 is lossless and off the size curve of the lossy qualities
+    let hi = ceiling.min(99);
+    let order = if ceiling == 100 {
         Order::SplitCeiling {
-            parallel: parallel && !loose,
+            parallel: parallel && !lossless_first,
         }
     } else {
         Order::Ceiling
     };
-    let mut search_ceiling = ceiling;
-    let mut result = fit_size(min_quality, ceiling, cap, order, parallel, |qs| {
-        encode_all(encoder, qs, probe, parallel)
+    // If only lossless is allowed, the real size is reported even over the cap
+    let effort = if floor == 100 {
+        Effort::Final
+    } else {
+        Effort::Search { cap }
+    };
+    let mut found = fit_size(floor, ceiling, cap, order, parallel, |qs| {
+        encode_all(encoder, qs, effort)
     })?;
-    let mut probes = std::mem::take(&mut result.probes);
-    // Dithering noise compresses badly, so search again without it, up to 99 as 100 never dithers
-    let ditherless_ceiling = ceiling.min(99);
-    if matches!(result.fit, Fit::Unreachable { .. })
-        && cli.dither.is_none()
-        && ditherless_ceiling >= min_quality
-        && encoder.drop_dither()
-    {
-        let retry = fit_size(
-            min_quality,
-            ditherless_ceiling,
-            cap,
-            Order::Floor,
-            parallel,
-            |qs| encode_all(encoder, qs, probe, parallel),
-        )?;
-        result.tries += retry.tries;
-        result.fit = retry.fit;
-        probes.extend(retry.probes);
-        search_ceiling = ditherless_ceiling;
+    // Dithering noise compresses badly, so search again without it, except for q100, which has none
+    if !found.fits && cli.dither.is_none() && hi >= floor && encoder.drop_dither() {
+        let first = found;
+        found = fit_size(floor, hi, cap, Order::Floor, parallel, |qs| {
+            encode_all(encoder, qs, effort)
+        })?;
+        found.tries += first.tries;
+        found.probes = [first.probes, found.probes].concat();
     }
-    report.tries = result.tries;
-    let found = matches!(result.fit, Fit::Found { .. });
-    let (Fit::Found {
-        mut quality,
-        data: searched,
+
+    let quality = found.quality;
+    let estimate = found.data.len();
+    // Retest 99 under a lossless ceiling, or a lossy ceiling and the quality below it
+    let lowest = ceiling.saturating_sub(1);
+    let finalize = || encoder.encode(quality, Effort::Final);
+    let mut ready = Vec::new();
+    if parallel && found.fits && quality < hi {
+        let (data, ahead) =
+            rayon::join(finalize, || encode_ahead(encoder, quality, hi, lowest, cap));
+        (found.data, ready) = (data?, ahead?);
+    } else if quality < 100 {
+        found.data = finalize()?;
     }
-    | Fit::Unreachable {
-        mut quality,
-        data: searched,
-    }) = result.fit;
-    // The search overestimates, so the final size decides
-    let searched_len = searched.len();
-    let hi = search_ceiling.min(99);
-    // After lossless only 99 is retested, otherwise a lossy ceiling and the quality below it
-    let lowest = if split { 99 } else { ceiling.saturating_sub(1) };
-    let refine = || encoder.refine(quality, searched);
-    let (mut data, mut ready) = if parallel && is_png && found && quality < hi {
-        let prepare = || -> Result<Vec<_>> {
-            let mut ready = Vec::new();
-            let ahead = if quality + 3 >= lowest {
-                // Near the ceiling, retesting and climbing share these
-                climb_start(quality, hi)
-            } else {
-                // The next quality is usually cached; if it fits, prepare the next jump and midpoint
-                let next = quality + 1;
-                let data = encoder.encode(next, Effort::Final)?;
-                let fits = data.len() as u64 <= cap;
-                ready.push((next, data));
-                if !fits {
-                    return Ok(ready);
-                }
-                vec![quality + 2, quality + 3]
-            };
-            let batch = encode_all(encoder, &ahead, Effort::Final, true)?;
-            ready.extend(ahead.into_iter().zip(batch));
-            Ok(ready)
-        };
-        let (data, batch) = rayon::join(refine, prepare);
-        (data?, batch?)
-    } else {
-        (refine()?, Vec::new())
-    };
-    let mut fits = data.len() as u64 <= cap;
-    // JPEG and WebP sizes were final all along
-    let mut top = None;
-    if is_png {
-        let candidates = lowest.max(min_quality)..=ceiling.min(99);
-        let gap = searched_len as f64 / data.len() as f64;
-        let mut retests = 0;
-        top = retest_top(
-            candidates,
-            fits.then_some(quality),
-            cap,
-            gap,
-            &probes,
-            &mut ready,
-            |q| {
-                retests += 1;
-                encoder.encode(q, Effort::Final)
-            },
-        )?;
-        report.tries += retests;
-    }
-    match top {
-        Some((q, d)) => {
-            (quality, data) = (q, d);
-            fits = true;
-        }
+    found.fits = found.data.len() as u64 <= cap;
+
+    let mut retests = 0;
+    let from = if found.fits { quality + 1 } else { floor };
+    let top = retest_top(
+        lowest.max(from)..=hi,
+        cap,
+        estimate as f64 / found.data.len() as f64,
+        &found.probes,
+        &mut ready,
+        |q| {
+            retests += 1;
+            encoder.encode(q, Effort::Final)
+        },
+    )?;
+    found.tries += retests;
+    if let Some((quality, data)) = top {
+        (found.fits, found.quality, found.data) = (true, quality, data);
+    } else if found.fits && found.data.len() < estimate {
         // Smaller than estimated, so a higher quality may fit
-        None if fits && data.len() < searched_len => {
-            let (q, d, tries) = climb(quality, data, hi, cap, parallel, ready, |qs| {
-                encode_all(encoder, qs, Effort::Final, parallel)
-            })?;
-            (quality, data) = (q, d);
-            report.tries += tries;
-        }
-        None => {}
+        let tries = found.tries;
+        found = climb(quality, found.data, hi, cap, parallel, ready, |qs| {
+            encode_all(encoder, qs, Effort::Final)
+        })?;
+        found.tries += tries;
     }
-    let status = if fits {
-        Status::Ok
-    } else if cli.best_effort {
-        Status::BestEffort
+    Ok(found)
+}
+
+/// What retesting down to `lowest` and climbing from `quality` to `hi` are about to ask for
+fn encode_ahead(
+    encoder: &Encoder,
+    quality: u8,
+    hi: u8,
+    lowest: u8,
+    cap: u64,
+) -> Result<Vec<Sample>> {
+    let mut ready = Vec::new();
+    let ahead = if quality + 3 >= lowest {
+        // Near the ceiling, retesting and climbing share these
+        climb_start(quality, hi)
     } else {
-        report.status = Status::SizeUnreachable;
-        report.quality = Some(quality);
-        report.dither = encoder.dither().filter(|_| quality < 100);
-        report.output_bytes = Some(data.len() as u64);
-        let hint = if is_png {
-            PNG_JPEG_HINT
-        } else {
-            "lower --min-quality"
-        };
-        bail!(
-            "quality {quality} still takes {}, over the limit of {}; {hint}, or add --best-effort to write the smallest result",
-            human_size(data.len() as u64),
-            human_size(cap)
-        );
+        // The next quality is usually cached; if it fits, prepare the next jump and midpoint
+        let next = quality + 1;
+        let data = encoder.encode(next, Effort::Final)?;
+        let fits = data.len() as u64 <= cap;
+        ready.push((next, data));
+        if !fits {
+            return Ok(ready);
+        }
+        vec![quality + 2, quality + 3]
     };
-    report.quality = Some(quality);
-    Ok((data, status))
+    let encoded = encode_all(encoder, &ahead, Effort::Final)?;
+    ready.extend(ahead.into_iter().zip(encoded));
+    Ok(ready)
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -287,32 +273,27 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+    use crate::decode::Pixels;
+    use crate::fixtures::{self, sample};
+    use crate::meta::Metadata;
     use crate::plan::plan;
 
     /// Noise, whose size clearly follows the pixel count and quality
     fn noise(format: OutputFormat, width: u32, height: u32, quality: u8) -> Vec<u8> {
-        let mut state = 5u32;
+        let mut noise = fixtures::noise();
         let rgba = (0..width * height)
             .flat_map(|_| {
-                state = state.wrapping_mul(1103515245).wrapping_add(12345) & 0x7fff_ffff;
-                let v = (state >> 16) as u8;
+                let v = noise();
                 [v, v.wrapping_mul(3), 255 - v, 255]
             })
             .collect();
         let cli = Cli::try_parse_from(["sqz", "x"]).unwrap();
-        Encoder::new(
-            format,
-            &cli,
-            width,
-            height,
-            decode::Pixels::Rgba(rgba),
-            Metadata::default(),
-        )
-        .encode(quality, Effort::Final)
-        .unwrap()
+        let (pixels, meta) = (Pixels::Rgba(rgba), Metadata::default());
+        Encoder::new(format, &cli, width, height, pixels, meta)
+            .encode(quality, Effort::Final)
+            .unwrap()
     }
 
-    /// Processes `input` in a temporary directory and returns the report and the file written
     fn run(name: &str, input: &[u8], args: &[&str]) -> (Report, Vec<u8>) {
         let dir = std::env::temp_dir().join(format!("sqz-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -331,7 +312,6 @@ mod tests {
         (report, output.unwrap())
     }
 
-    /// The reported sizes before and after scaling
     fn sizes(report: &Report) -> [Option<(u32, u32)>; 2] {
         [
             report.input_width.zip(report.input_height),
@@ -381,7 +361,7 @@ mod tests {
         ]
         .par_iter()
         .for_each(|&(name, input, output)| {
-            let original = fs::read(decode::sample(name)).unwrap();
+            let original = fs::read(sample(name)).unwrap();
             let args = ["-e", "256", "-f", "webp", "-s", "10KB"];
             let (report, data) = run(name, &original, &args);
             assert_eq!(report.status, Status::Ok, "{name}");
@@ -390,7 +370,7 @@ mod tests {
             let decoded = decode::decode(&data, 1).unwrap();
             assert_eq!((decoded.width, decoded.height), output, "{name}");
             // Only the HEIC sample has EXIF, which must reach the output
-            assert_eq!(decoded.exif.is_some(), name == "sample.heic", "{name}");
+            assert_eq!(decoded.meta.exif.is_some(), name == "sample.heic", "{name}");
         });
     }
 
