@@ -9,9 +9,9 @@ use crate::cli::Chroma;
 use crate::decode::{Pixels, map_pixels};
 use crate::meta::Metadata;
 
-/// Capacity of an APP1 segment; the encoder truncates anything longer into corrupt data
+/// Longer EXIF makes the encoder fail, and longer XMP gets split into parts that are not valid XML
 const MAX_EXIF_BYTES: usize = 65527;
-const MAX_XMP_BYTES: usize = 65504;
+const MAX_XMP_BYTES: usize = 65502;
 
 pub struct JpegJob {
     width: u32,
@@ -168,18 +168,20 @@ mod tests {
         let encode = |meta| job(8, 4, false, meta).encode(80).unwrap();
         assert_has_rotated_metadata(&encode(rotated_metadata()));
 
-        let mut exif = ROTATED_TIFF.to_vec();
-        exif.resize(MAX_EXIF_BYTES + 1, 0);
-        let mut xmp = ROTATED_XMP.to_vec();
-        xmp.resize(MAX_XMP_BYTES + 1, b' ');
-        let jpeg = encode(Metadata {
-            icc: None,
-            exif: Some(exif),
-            xmp: Some(xmp),
-        });
-        let out = decode(&jpeg, 1).unwrap();
-        assert_eq!((out.width, out.height), (8, 4));
-        assert!(out.meta.exif.is_none());
-        assert!(out.meta.xmp.is_none());
+        for (extra, fits) in [(0, true), (1, false)] {
+            let mut exif = ROTATED_TIFF.to_vec();
+            exif.resize(MAX_EXIF_BYTES + extra, 0);
+            let mut xmp = ROTATED_XMP.to_vec();
+            xmp.resize(MAX_XMP_BYTES + extra, b' ');
+            let sizes = (exif.len(), xmp.len());
+            let jpeg = encode(Metadata {
+                icc: None,
+                exif: Some(exif),
+                xmp: Some(xmp),
+            });
+            let meta = decode(&jpeg, 1).unwrap().meta;
+            assert_eq!(meta.exif.map(|exif| exif.len()), fits.then_some(sizes.0));
+            assert_eq!(meta.xmp.map(|xmp| xmp.len()), fits.then_some(sizes.1));
+        }
     }
 }
