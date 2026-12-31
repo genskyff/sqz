@@ -26,11 +26,11 @@ fn main() -> ExitCode {
     let mut cli = Cli::parse();
     cli.inputs = expand_inputs(&cli.inputs);
     if cli.output.is_some() && cli.inputs.len() > 1 {
-        eprintln!("错误：-o 只能用于单个输入，多个输入请用 -d");
+        eprintln!("error: -o takes a single input; use -d for several");
         return ExitCode::from(2);
     }
     if cli.convert_only && explicit_format(&cli).is_none() {
-        eprintln!("错误：--convert-only 须用 -f 或 -o 的扩展名指定格式");
+        eprintln!("error: --convert-only needs a format from -f or the extension of -o");
         return ExitCode::from(2);
     }
     if let Some(threads) = cli.jobs
@@ -38,7 +38,7 @@ fn main() -> ExitCode {
             .num_threads(threads)
             .build_global()
     {
-        eprintln!("错误：无法创建线程池：{e}");
+        eprintln!("error: cannot create the thread pool: {e}");
         return ExitCode::from(2);
     }
 
@@ -54,7 +54,7 @@ fn main() -> ExitCode {
             && let Some(other) = claimed.insert(path_key(&plan.output), input)
         {
             eprintln!(
-                "错误：{} 和 {} 会写到同一个文件 {}，请用 --suffix 或分开处理",
+                "error: {} and {} would both be written to {}; use separate runs with a different -d or --suffix",
                 other.display(),
                 input.display(),
                 plan.output.display()

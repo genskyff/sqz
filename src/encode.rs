@@ -50,7 +50,7 @@ impl OutputFormat {
         )
     }
 
-    /// 有损格式超过 95 体积暴涨而肉眼难辨
+    /// Above 95, lossy formats grow sharply without a visible gain
     pub fn size_mode_ceiling(self) -> u8 {
         match self {
             OutputFormat::Jpeg | OutputFormat::Webp => 95,
@@ -156,7 +156,7 @@ fn is_gray<const C: usize>(pixels: &[u8]) -> bool {
         .all(|p| p[0] == p[1] && p[1] == p[2])
 }
 
-/// ICC 头第 16-19 字节是颜色空间，和输出的颜色模型一致才能嵌入
+/// Bytes 16-19 of an ICC profile name its color space, which has to match the output
 fn icc_matches(icc: &[u8], gray: bool) -> bool {
     icc.get(16..20) == Some(if gray { &b"GRAY"[..] } else { &b"RGB "[..] })
 }

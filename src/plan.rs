@@ -15,7 +15,7 @@ pub struct Plan {
     pub output: PathBuf,
 }
 
-/// PowerShell 和 cmd 不展开通配符；匹配不到的原样留给后面报错
+/// PowerShell and cmd leave wildcards to us; those without a match stay and are reported later
 pub fn expand_inputs(inputs: &[PathBuf]) -> Vec<PathBuf> {
     let options = glob::MatchOptions {
         case_sensitive: !cfg!(windows),
@@ -52,14 +52,14 @@ fn is_pattern(path: &Path) -> bool {
 
 pub fn plan(cli: &Cli, input: &Path) -> Result<Plan> {
     if is_pattern(input) && !input.exists() {
-        bail!("通配符没有匹配到文件");
+        bail!("no files match the pattern");
     }
     let mut head = Vec::with_capacity(512);
     File::open(input)
-        .context("无法打开文件")?
+        .context("cannot open the file")?
         .take(512)
         .read_to_end(&mut head)
-        .context("读取失败")?;
+        .context("cannot read the file")?;
     let input_format = decode::sniff(&head).context(decode::UNSUPPORTED_INPUT)?;
 
     let format = explicit_format(cli).unwrap_or(match input_format {
@@ -71,9 +71,12 @@ pub fn plan(cli: &Cli, input: &Path) -> Result<Plan> {
     let output = output_path(cli, input, format);
     if !cli.overwrite && output.exists() {
         if same_file(&output, input) {
-            bail!("输出路径就是输入文件，加 --overwrite 才能原地覆盖");
+            bail!("the output is the input file; add --overwrite to replace it");
         }
-        bail!("输出文件已存在：{}，加 --overwrite 覆盖", output.display());
+        bail!(
+            "the output file already exists: {}; add --overwrite to replace it",
+            output.display()
+        );
     }
     Ok(Plan {
         input_format,
@@ -119,7 +122,7 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// 输出文件可能还不存在，用绝对路径判断是不是同一个
+/// Identifies a file by its absolute path, as an output may not exist yet
 pub fn path_key(path: &Path) -> String {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let key = abs.to_string_lossy().into_owned();
@@ -139,7 +142,7 @@ mod tests {
     #[test]
     fn expand_inputs_globs_and_dedupes() {
         let dir = std::env::temp_dir().join(format!("sqz-glob-{}", std::process::id()));
-        // 名字像图片的目录不应被选中
+        // A directory named like an image must not match
         fs::create_dir_all(dir.join("sub.png")).unwrap();
         for name in ["a.png", "b.PNG", "c.jpg"] {
             fs::write(dir.join(name), b"").unwrap();

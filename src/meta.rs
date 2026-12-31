@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use image::metadata::Orientation;
 
-/// 写进输出的元数据：EXIF 是裸 TIFF，XMP 是 XML，都已按输出改好
+/// Metadata adjusted to the output, with EXIF as bare TIFF and XMP as XML
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Metadata<'a> {
     pub icc: Option<&'a [u8]>,
@@ -11,13 +11,13 @@ pub struct Metadata<'a> {
     pub xmp: Option<&'a [u8]>,
 }
 
-/// 去掉 JPEG 式的 `Exif\0\0` 前缀，不是 TIFF 的丢弃
+/// Strips the JPEG-style `Exif\0\0` prefix and rejects anything but TIFF
 pub fn tiff_exif(raw: &[u8]) -> Option<&[u8]> {
     let tiff = raw.strip_prefix(b"Exif\0\0").unwrap_or(raw);
     (tiff.starts_with(b"II*\0") || tiff.starts_with(b"MM\0*")).then_some(tiff)
 }
 
-/// 像素已转正：方向改成正常、尺寸改成输出尺寸，否则看图软件会再转一次
+/// Sets the output size and resets the orientation, or viewers would rotate upright pixels again
 pub fn exif_for_output(raw: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     let mut exif = tiff_exif(raw)?.to_vec();
     let _ = Orientation::remove_from_exif_chunk(&mut exif);
@@ -25,7 +25,7 @@ pub fn exif_for_output(raw: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     Some(exif)
 }
 
-/// 旋转和镜像：先转置，再左右、上下翻转
+/// Rotation and mirroring as a transposition followed by flips
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Reorientation {
     transpose: bool,
@@ -66,14 +66,14 @@ impl Reorientation {
     }
 }
 
-/// 方向和尺寸同 EXIF 一样改掉，MWG 区域按 `regions` 换到输出像素上；不是 UTF-8 的丢弃
+/// Like [`exif_for_output`], and moves MWG regions by `regions`; rejects anything but UTF-8
 pub fn xmp_for_output(
     raw: &[u8],
     width: u32,
     height: u32,
     regions: Reorientation,
 ) -> Option<Vec<u8>> {
-    // 有的写入方在 XMP 包后补 NUL，PNG 的 iTXt 文本里不允许出现
+    // Some writers pad XMP with NUL, which iTXt in PNG does not allow
     let mut xml = std::str::from_utf8(raw)
         .ok()?
         .trim_end_matches('\0')
@@ -87,7 +87,7 @@ pub fn xmp_for_output(
     ] {
         set_values(&mut xml, name, &value.to_string());
     }
-    // MWG 的区域坐标相对于应用 EXIF 方向之前的图像，像素转正了区域也得跟着转
+    // MWG regions refer to the image before its EXIF orientation is applied
     if regions != Reorientation::default() {
         let stored = if regions.transpose {
             (height, width)
@@ -106,7 +106,7 @@ pub fn xmp_for_output(
     {
         let mut dims = xml[range.clone()].to_owned();
         let pixel = value(&dims, "stDim:unit").is_none_or(|unit| unit == "pixel");
-        // 没转像素，记录的尺寸却横竖颠倒：区域是没随旋转更新的旧坐标，尺寸原样保留，不掩盖这个不一致
+        // Swapped sizes without a rotation mean that the regions are stale; do not hide that
         let stale = regions == Reorientation::default()
             && value(&dims, "stDim:w")
                 .zip(value(&dims, "stDim:h"))
@@ -121,13 +121,13 @@ pub fn xmp_for_output(
     Some(xml.into_bytes())
 }
 
-/// 圆的直径相对于短边，转了不变；看不懂的区域返回 None
+/// None for unknown units; a circle keeps its diameter, which is relative to the short edge
 fn reorient_area(
     area: &str,
     turn: Reorientation,
     (stored_w, stored_h): (u32, u32),
 ) -> Option<String> {
-    // 规范只定义了 normalized；有的软件写 pixel，按存储尺寸换算
+    // The spec only has normalized, but some software writes pixels of the stored size
     let (mut extent_x, mut extent_y) = match value(area, "stArea:unit") {
         None | Some("normalized") => (1.0, 1.0),
         Some("pixel") => (f64::from(stored_w), f64::from(stored_h)),
@@ -163,13 +163,13 @@ fn reorient_area(
     Some(area)
 }
 
-/// 6 位小数对 normalized 坐标已远小于一个像素
+/// 6 decimals of a normalized coordinate are far less than a pixel
 fn coordinate(v: f64) -> String {
     let text = format!("{v:.6}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-/// 像素等比缩小之后：尺寸改成输出尺寸；按像素写的 MWG 区域乘上 `scale`，normalized 的不受缩放影响
+/// Sets the size after scaling and multiplies MWG regions given in pixels by `scale`
 pub fn xmp_for_resized(xmp: &[u8], width: u32, height: u32, scale: f64) -> Option<Vec<u8>> {
     let resized = xmp_for_output(xmp, width, height, Reorientation::default())?;
     let mut xml = String::from_utf8(resized).ok()?;
@@ -188,7 +188,7 @@ pub fn xmp_for_resized(xmp: &[u8], width: u32, height: u32, scale: f64) -> Optio
     Some(xml.into_bytes())
 }
 
-/// 每个 `<name ...>` 元素的范围：自闭合的到 `/>`，否则到 `</name>`
+/// The range of each `<name ...>` element, through `/>` or `</name>`
 fn element_ranges(xml: &str, name: &str) -> Vec<Range<usize>> {
     let open = format!("<{name}");
     let close = format!("</{name}>");
@@ -197,7 +197,7 @@ fn element_ranges(xml: &str, name: &str) -> Vec<Range<usize>> {
     while let Some(found) = xml[from..].find(&open) {
         let start = from + found;
         from = start + open.len();
-        // 免得匹配到更长的名字
+        // Skip names that only start with this one
         if !xml[from..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
             continue;
         }
@@ -218,7 +218,7 @@ fn element_ranges(xml: &str, name: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-/// `name="v"`、`name='v'`、`<name>v</name>` 三种写法都认；前面紧挨名字字符的不算，免得匹配到别的前缀里
+/// Finds `name="v"`, `name='v'` or `<name>v</name>`, but not at the end of a longer name
 fn value_range(xml: &str, name: &str, from: usize) -> Option<Range<usize>> {
     let forms = [
         (format!("{name}=\""), '"'),
@@ -261,7 +261,7 @@ const EXIF_IFD: u16 = 0x8769;
 const PIXEL_X_DIMENSION: u16 = 0xA002;
 const PIXEL_Y_DIMENSION: u16 = 0xA003;
 
-/// 改 IFD0 的 ImageWidth/ImageLength 和 Exif IFD 的 PixelX/YDimension；只原地改已有条目，偏移不变
+/// Edits the size entries of IFD0 and the Exif IFD in place, without adding any
 pub fn set_exif_dimensions(exif: &mut [u8], width: u32, height: u32) {
     let big_endian = exif.starts_with(b"MM");
     let mut tiff = Tiff {
@@ -330,7 +330,7 @@ impl Tiff<'_> {
         self.data[at..at + 4].copy_from_slice(&bytes);
     }
 
-    /// 各条目的偏移，每条 12 字节；条目表越界当作空表
+    /// Offsets of the 12-byte entries, or none if the table is out of bounds
     fn entries(&self, ifd: usize) -> StepBy<Range<usize>> {
         let start = ifd.saturating_add(2);
         let count = self.u16(ifd).map_or(0, usize::from);
@@ -339,7 +339,7 @@ impl Tiff<'_> {
         (start..end).step_by(12)
     }
 
-    /// 尺寸标签是 SHORT 或 LONG，单个值内联在条目最后 4 字节；SHORT 放不下时改成 LONG
+    /// A single SHORT or LONG is stored inline; a SHORT that is too small becomes a LONG
     fn set_dimension(&mut self, entry: usize, value: u32) {
         const SHORT: u16 = 3;
         const LONG: u16 = 4;
@@ -360,7 +360,7 @@ impl Tiff<'_> {
     }
 }
 
-/// 只含 Orientation=6 的小端 TIFF，即顺时针转 90°
+/// Little-endian TIFF with nothing but Orientation=6, 90° clockwise
 #[cfg(test)]
 pub const ROTATED_TIFF: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
 
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(exif_for_output(b"not exif", 4, 8), None);
     }
 
-    /// 返回 TIFF 和四个尺寸条目的偏移；ImageLength 是 LONG，其余是 SHORT
+    /// TIFF and the offsets of its four size entries, all SHORT except for ImageLength
     fn tiff_with_dimensions(big_endian: bool) -> (Vec<u8>, [usize; 4]) {
         let mut t = Vec::new();
         let u16b = |v: u16| {
@@ -416,7 +416,7 @@ mod tests {
         };
         t.extend(if big_endian { *b"MM\0*" } else { *b"II*\0" });
         t.extend(u32b(8));
-        // IFD0 在 8，4 个条目，长 2 + 4*12 + 4 = 54；Exif IFD 在 62
+        // IFD0 at 8 takes 2 + 4*12 + 4 = 54 bytes, so the Exif IFD is at 62
         t.extend(u16b(4));
         entry(&mut t, IMAGE_WIDTH, 3, 5712);
         entry(&mut t, IMAGE_LENGTH, 4, 4284);
@@ -434,7 +434,7 @@ mod tests {
     fn exif_for_output_sets_dimensions() {
         for big_endian in [false, true] {
             let (raw, [width, length, pixel_x, pixel_y]) = tiff_with_dimensions(big_endian);
-            // 高度超出 SHORT，条目要改成 LONG
+            // The height does not fit a SHORT
             let mut out = exif_for_output(&raw, 4284, 70000).unwrap();
             assert_eq!(out.len(), raw.len());
             assert_eq!(
@@ -493,7 +493,7 @@ mod tests {
         assert_eq!(exif(1), Reorientation::default());
         assert_eq!(exif(6).then(exif(6)), exif(3));
         assert_eq!(exif(6).then(exif(8)), exif(1));
-        // 先左右翻转再顺时针转 90° 等于 transverse
+        // Mirroring and then turning 90° clockwise is a transverse
         assert_eq!(exif(2).then(exif(6)), exif(7));
         assert_eq!(exif(4).then(exif(6)), exif(5));
     }
@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn xmp_regions_follow_rotation() {
-        // 元素形式，坐标按转正前的横图
+        // Elements, with coordinates from before the rotation
         let apple = concat!(
             r#"<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Seq>"#,
             r#"<rdf:li rdf:parseType="Resource"><mwg-rs:Area rdf:parseType="Resource">"#,
@@ -543,7 +543,7 @@ mod tests {
         );
         let out =
             xmp_for_output(apple.as_bytes(), 4284, 5712, Reorientation::from_exif(6)).unwrap();
-        // 顺时针转 90°：(x, y) → (1 - y, x)，宽高对调
+        // 90° clockwise: (x, y) → (1 - y, x), width and height swapped
         assert_eq!(
             String::from_utf8(out).unwrap(),
             apple
@@ -555,13 +555,13 @@ mod tests {
                 .replace("<stDim:w>5712<", "<stDim:w>4284<")
         );
 
-        // 属性形式，含一个圆形区域
+        // Attributes, including a circle
         let spec = concat!(
             r#"<mwg-rs:AppliedToDimensions stDim:w="4288" stDim:h="2848" stDim:unit="pixel"/>"#,
             r#"<mwg-rs:Area stArea:x="0.2" stArea:y="0.25" stArea:w="0.06" stArea:h="0.09" stArea:unit="normalized"/>"#,
             r#"<mwg-rs:Area stArea:x="0.3" stArea:y="0.4" stArea:d="0.1" stArea:unit="normalized"/>"#,
         );
-        // 逆时针转 90°：(x, y) → (y, 1 - x)
+        // 90° counterclockwise: (x, y) → (y, 1 - x)
         let out = xmp_for_output(spec.as_bytes(), 2848, 4288, Reorientation::from_exif(8)).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
@@ -572,7 +572,7 @@ mod tests {
             )
         );
 
-        // 没转像素时区域不动；尺寸只是缩放过就更新
+        // Without a rotation, regions stay and a size that was only scaled is updated
         let out = xmp_for_output(spec.as_bytes(), 4288, 2848, Reorientation::default()).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), spec);
         let out = xmp_for_output(spec.as_bytes(), 2144, 1424, Reorientation::default()).unwrap();
@@ -587,7 +587,7 @@ mod tests {
 
     #[test]
     fn xmp_for_resized_scales_dimensions_and_pixel_regions() {
-        // 存储 4000×3000 的横图，顺时针转 90° 成 3000×4000，再缩到长边 1600
+        // Stored as 4000×3000, turned 90° clockwise to 3000×4000, then scaled to 1200×1600
         let stored = concat!(
             r#"<rdf:Description tiff:Orientation="6" tiff:ImageWidth="4000" tiff:ImageLength="3000"/>"#,
             r#"<mwg-rs:AppliedToDimensions stDim:w="4000" stDim:h="3000" stDim:unit="pixel"/>"#,
@@ -598,7 +598,7 @@ mod tests {
         let upright =
             xmp_for_output(stored.as_bytes(), 3000, 4000, Reorientation::from_exif(6)).unwrap();
         let out = xmp_for_resized(&upright, 1200, 1600, 0.4).unwrap();
-        // 转正：(x, y) → (3000 - y, x)，宽高对调；缩小：像素坐标乘 0.4，normalized 的只转不缩
+        // Turning maps (x, y) to (3000 - y, x), scaling multiplies pixel coordinates by 0.4
         assert_eq!(
             String::from_utf8(out).unwrap(),
             concat!(
@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn xmp_keeps_stale_regions() {
-        // 源文件已转正但区域没更新，尺寸横竖颠倒
+        // Rotated by software that did not update the regions, so the sizes are swapped
         let stale = concat!(
             r#"<mwg-rs:AppliedToDimensions stDim:w="5712" stDim:h="4284" stDim:unit="pixel"/>"#,
             r#"<mwg-rs:Area stArea:x="0.6" stArea:y="0.5" stArea:w="0.1" stArea:h="0.2" stArea:unit="normalized"/>"#,

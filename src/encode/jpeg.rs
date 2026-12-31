@@ -8,7 +8,7 @@ use crate::cli::{Chroma, Rgb};
 use crate::decode::Pixels;
 use crate::meta::Metadata;
 
-/// APP1 段的容量；超出时编码器会截断成坏数据，宁可不写
+/// Capacity of an APP1 segment; the encoder truncates anything longer into corrupt data
 const MAX_EXIF_BYTES: usize = 65527;
 const MAX_XMP_BYTES: usize = 65504;
 
@@ -73,7 +73,7 @@ impl<'a> JpegJob<'a> {
             EncoderConfig::ycbcr(q, self.chroma)
         }
         .optimization(OptimizationPreset::JpegliProgressive)
-        // Claude API 等解码器拒收带 restart marker 的渐进式 JPEG
+        // Some decoders, such as the Claude API, reject progressive JPEG with restart markers
         .restart_mcu_rows(0);
         let mut request = config.request();
         if let Some(icc) = self.meta.icc {
@@ -87,7 +87,7 @@ impl<'a> JpegJob<'a> {
         }
         request
             .encode_bytes(&self.pixels, self.width, self.height, self.layout)
-            .map_err(|e| anyhow!("JPEG 编码失败：{e}"))
+            .map_err(|e| anyhow!("cannot encode JPEG: {e}"))
     }
 }
 
@@ -137,7 +137,7 @@ mod tests {
             );
             decode(&job.encode(80).unwrap(), 1).unwrap()
         };
-        // 读回时转了方向，说明 EXIF 写进去了
+        // Reading it back rotates it, so EXIF was written
         let out = encode(ROTATED_TIFF, ROTATED_XMP);
         assert_eq!((out.width, out.height), (4, 8));
         assert!(out.exif.is_some());

@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::encode::OutputFormat;
 
-pub const PNG_JPEG_HINT: &str = "照片类图片可改用 -f jpg";
+pub const PNG_JPEG_HINT: &str = "for photos try -f jpg";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,7 +28,7 @@ pub struct Report {
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
-    /// 转正后、缩小前的尺寸
+    /// Upright size before scaling
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,17 +85,17 @@ pub fn human_size(bytes: u64) -> String {
 pub fn print_json(reports: &[Report]) {
     println!(
         "{}",
-        serde_json::to_string_pretty(reports).expect("报告可序列化")
+        serde_json::to_string_pretty(reports).expect("reports can be serialized")
     );
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn print_human(reports: &[Report]) {
     for r in reports {
-        let message = r.error.as_deref().unwrap_or("未知错误");
+        let message = r.error.as_deref().unwrap_or("unknown error");
         match r.status {
-            Status::Error => eprintln!("{}：错误：{message}", r.input),
-            Status::SizeUnreachable => eprintln!("{}：{message}", r.input),
+            Status::Error => eprintln!("{}: error: {message}", r.input),
+            Status::SizeUnreachable => eprintln!("{}: {message}", r.input),
             Status::Ok | Status::KeptOriginal | Status::BestEffort => {
                 let (input_bytes, output_bytes) =
                     (r.input_bytes.unwrap_or(0), r.output_bytes.unwrap_or(0));
@@ -120,14 +120,16 @@ pub fn print_human(reports: &[Report]) {
                     line.push_str(&format!("  dither={d}"));
                 }
                 if r.tries > 1 {
-                    line.push_str(&format!("  试了 {} 次", r.tries));
+                    line.push_str(&format!("  {} tries", r.tries));
                 }
                 match r.status {
-                    Status::KeptOriginal => line.push_str("  未变小，保留原图"),
-                    Status::BestEffort if r.format == Some(OutputFormat::Png) => {
-                        line.push_str(&format!("  未达上限，已写出最小结果；{PNG_JPEG_HINT}"))
+                    Status::KeptOriginal => line.push_str("  not smaller, kept the original"),
+                    Status::BestEffort if r.format == Some(OutputFormat::Png) => line.push_str(
+                        &format!("  over the limit, wrote the smallest result; {PNG_JPEG_HINT}"),
+                    ),
+                    Status::BestEffort => {
+                        line.push_str("  over the limit, wrote the smallest result")
                     }
-                    Status::BestEffort => line.push_str("  未达上限，已写出最小结果"),
                     _ => {}
                 }
                 println!("{line}");
@@ -140,7 +142,7 @@ pub fn print_human(reports: &[Report]) {
         let total_in: u64 = done.iter().filter_map(|r| r.input_bytes).sum();
         let total_out: u64 = done.iter().filter_map(|r| r.output_bytes).sum();
         println!(
-            "共 {} 个：成功 {}，失败 {}；{} → {}",
+            "{} files: {} ok, {} failed; {} → {}",
             reports.len(),
             done.len(),
             reports.len() - done.len(),

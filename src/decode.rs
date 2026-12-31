@@ -20,7 +20,7 @@ pub enum InputFormat {
     Webp,
 }
 
-pub const UNSUPPORTED_INPUT: &str = "不支持的输入格式，仅支持 PNG、JPEG、HEIC、WebP";
+pub const UNSUPPORTED_INPUT: &str = "unsupported input format, expected PNG, JPEG, HEIC or WebP";
 
 pub enum Pixels {
     Rgb(Vec<u8>),
@@ -41,7 +41,7 @@ impl Pixels {
     }
 }
 
-/// 像素已转正，EXIF 和 XMP 已同步方向和尺寸
+/// Pixels are upright, and EXIF and XMP agree with their orientation and size
 pub struct Decoded {
     pub width: u32,
     pub height: u32,
@@ -52,7 +52,7 @@ pub struct Decoded {
 }
 
 impl Decoded {
-    /// `regions`：MWG 区域从记录时的坐标系到输出像素的变换
+    /// `regions` takes MWG regions from their recorded coordinates to the output pixels
     fn new(
         width: u32,
         height: u32,
@@ -72,7 +72,7 @@ impl Decoded {
         }
     }
 
-    /// 长边超过 `max_edge` 时等比缩小，元数据里的尺寸跟着改；返回缩小前的尺寸
+    /// Scales down until the long edge fits `max_edge`, metadata included, and returns the previous size
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn shrink_to_edge(&mut self, max_edge: u32) -> Option<(u32, u32)> {
         let source = (self.width, self.height);
@@ -103,7 +103,7 @@ impl Decoded {
     }
 }
 
-/// Lanczos3 缩小，先横后竖，逐行并行；按预乘 alpha 加权，否则透明像素的颜色会渗进边缘
+/// Lanczos3 downscaling on premultiplied alpha, or transparent colors would bleed into edges
 fn resample<const C: usize>(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
     let width = from.0 as usize;
     let new_row = to.0 as usize * 4;
@@ -118,7 +118,7 @@ fn resample<const C: usize>(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> 
             || vec![[0f32; 4]; width],
             |line, (out, src)| {
                 for (p, s) in line.iter_mut().zip(src.as_chunks::<C>().0) {
-                    // 与不透明 RGBA 保持相同的舍入结果
+                    // Rounds exactly like opaque RGBA
                     let a = if C == 4 { f32::from(s[3]) } else { 255.0 };
                     *p = [
                         f32::from(s[0]) * a,
@@ -154,7 +154,7 @@ fn resample<const C: usize>(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> 
             let pixels = out.as_chunks_mut::<C>().0.iter_mut();
             for (o, p) in pixels.zip(sums.as_chunks::<4>().0) {
                 let a = p[3];
-                // 加 0.5 再截断即四舍五入，越界的值由 as 截到 0-255；全透明的像素留 0
+                // Fully transparent pixels stay 0, and `as` clamps Lanczos overshoot to 0-255
                 if a >= 0.5 {
                     let color = |c: f32| (c / a + 0.5) as u8;
                     o[..3].copy_from_slice(&[color(p[0]), color(p[1]), color(p[2])]);
@@ -168,7 +168,7 @@ fn resample<const C: usize>(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> 
     out
 }
 
-/// 每个输出像素的起始输入下标和归一化权重，只用于缩小；取样位置和窗口同 image 的 Lanczos3
+/// First input index and normalized weights of each output pixel, matching Lanczos3 in `image`
 fn lanczos3_weights(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {
     let sinc = |t: f32| {
         if t == 0.0 {
@@ -211,12 +211,12 @@ pub fn sniff(data: &[u8]) -> Option<InputFormat> {
     if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
         return Some(InputFormat::Webp);
     }
-    // ISO BMFF：[box size][ftyp][major brand][minor version][compatible brands...]
+    // ISO BMFF: box size, "ftyp", major brand, minor version, compatible brands
     if data.len() >= 16 && &data[4..8] == b"ftyp" {
         let box_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
         let end = box_len.clamp(16, data.len());
         let (fields, _) = data[8..end].as_chunks::<4>();
-        // 第 1 个字段是 minor version，不是 brand
+        // Field 1 is the minor version
         let has_hevc_brand = fields.iter().enumerate().any(|(i, b)| {
             i != 1 && matches!(b, b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx")
         });
@@ -241,12 +241,14 @@ pub fn decode(data: &[u8], input_count: usize) -> Result<Decoded> {
 fn decode_with_image(data: &[u8], image_format: ImageFormat) -> Result<Decoded> {
     let mut decoder = ImageReader::with_format(Cursor::new(data), image_format)
         .into_decoder()
-        .context("解析图片头失败")?;
-    let icc = decoder.icc_profile().context("读取 ICC 失败")?;
-    let exif = decoder.exif_metadata().context("读取 EXIF 失败")?;
-    let xmp = decoder.xmp_metadata().context("读取 XMP 失败")?;
-    let orientation = decoder.orientation().context("读取 EXIF 方向失败")?;
-    let mut img = DynamicImage::from_decoder(decoder).context("解码失败")?;
+        .context("cannot parse the image header")?;
+    let icc = decoder.icc_profile().context("cannot read ICC")?;
+    let exif = decoder.exif_metadata().context("cannot read EXIF")?;
+    let xmp = decoder.xmp_metadata().context("cannot read XMP")?;
+    let orientation = decoder
+        .orientation()
+        .context("cannot read the EXIF orientation")?;
+    let mut img = DynamicImage::from_decoder(decoder).context("cannot decode the image")?;
     img.apply_orientation(orientation);
     let rgba = img.into_rgba8();
     Ok(Decoded::new(
@@ -262,13 +264,13 @@ fn decode_with_image(data: &[u8], image_format: ImageFormat) -> Result<Decoded> 
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn decode_heic(data: &[u8], input_count: usize) -> Result<Decoded> {
-    let info = heic::ImageInfo::from_bytes(data).map_err(|e| anyhow!("HEIC 解析失败：{e}"))?;
+    let info = heic::ImageInfo::from_bytes(data).map_err(|e| anyhow!("cannot parse HEIC: {e}"))?;
     let workers = rayon::current_num_threads();
     let threads = workers.div_ceil(input_count);
-    // 单图并行转 RGB 更快，批量流式解码更省内存
+    // A single image converts to RGB faster in parallel, a batch takes less memory streamed
     let stream = threads < workers && !info.has_alpha;
     let mut rgb_len = None;
-    // 像素已转正，iPhone 的 MWG 区域优先按 EXIF 方向换算
+    // Pixels come out upright, but iPhone MWG regions follow the EXIF orientation if there is one
     let mut regions = info
         .exif
         .as_deref()
@@ -279,8 +281,10 @@ fn decode_heic(data: &[u8], input_count: usize) -> Result<Decoded> {
     let need_transforms = info.xmp.is_some() && regions.is_none();
     if stream || need_transforms {
         let container = heic::heif::parse(data, &heic::Unstoppable)
-            .map_err(|e| anyhow!("HEIC 解析失败：{e}"))?;
-        let item = container.primary_item().context("HEIC 缺少主图")?;
+            .map_err(|e| anyhow!("cannot parse HEIC: {e}"))?;
+        let item = container
+            .primary_item()
+            .context("HEIC has no primary image")?;
         if stream {
             rgb_len = streaming_rgb_len(&container, &item);
         }
@@ -289,7 +293,7 @@ fn decode_heic(data: &[u8], input_count: usize) -> Result<Decoded> {
         }
     }
     let (width, height, pixels) = heic_pixels(data, threads, info.has_alpha, rgb_len)
-        .map_err(|e| anyhow!("HEIC 解码失败：{e}"))?;
+        .map_err(|e| anyhow!("cannot decode HEIC: {e}"))?;
     Ok(Decoded::new(
         width,
         height,
@@ -339,7 +343,7 @@ fn streaming_rgb_len(container: &HeifContainer<'_>, item: &Item) -> Option<usize
     let grid = container.get_item_data(item.id).ok()?;
     let &[_, flags, rows, cols] = grid.first_chunk()?;
     let (w, h) = item.dimensions?;
-    // decode_into 预分配前沿用 heic 整帧解码的尺寸和内存上限
+    // The limits heic applies to whole frames, checked before allocating for decode_into
     if !(1..=16384).contains(&w)
         || !(1..=16384).contains(&h)
         || DecoderConfig::estimate_memory(w, h, PixelLayout::Rgba8) > 1 << 30
@@ -369,7 +373,7 @@ fn streaming_rgb_len(container: &HeifContainer<'_>, item: &Item) -> Option<usize
     Some(w as usize * h as usize * 3)
 }
 
-/// 按 heic 的解码顺序组合 imir、irot
+/// Combines imir and irot in the order heic applies them
 fn heic_reorientation(transforms: &[Transform]) -> Reorientation {
     transforms.iter().fold(Reorientation::default(), |acc, t| {
         let step = match t {
@@ -388,20 +392,22 @@ fn heic_reorientation(transforms: &[Transform]) -> Reorientation {
 }
 
 fn decode_webp(data: &[u8]) -> Result<Decoded> {
-    let info = zenwebp::ImageInfo::from_webp(data).map_err(|e| anyhow!("WebP 解析失败：{e}"))?;
+    let info =
+        zenwebp::ImageInfo::from_webp(data).map_err(|e| anyhow!("cannot parse WebP: {e}"))?;
     if info.has_animation {
-        bail!("不支持动图 WebP");
+        bail!("animated WebP is not supported");
     }
     let (rgba, width, height) =
-        zenwebp::oneshot::decode_rgba(data).map_err(|e| anyhow!("WebP 解码失败：{e}"))?;
-    // WebP 解码不应用 EXIF 方向；有的写入方给 EXIF 带上 JPEG 式前缀
+        zenwebp::oneshot::decode_rgba(data).map_err(|e| anyhow!("cannot decode WebP: {e}"))?;
+    // The WebP decoder does not apply the EXIF orientation
     let orientation = info
         .exif
         .as_deref()
         .and_then(tiff_exif)
         .and_then(Orientation::from_exif_chunk)
         .unwrap_or(Orientation::NoTransforms);
-    let rgba = RgbaImage::from_raw(width, height, rgba).context("WebP 像素数据长度不符")?;
+    let rgba =
+        RgbaImage::from_raw(width, height, rgba).context("WebP pixel data has the wrong length")?;
     let mut img = DynamicImage::ImageRgba8(rgba);
     img.apply_orientation(orientation);
     let rgba = img.into_rgba8();
@@ -416,7 +422,7 @@ fn decode_webp(data: &[u8]) -> Result<Decoded> {
     ))
 }
 
-/// `assets/` 下样张的路径
+/// Path of a sample image in `assets/`
 #[cfg(test)]
 pub fn sample(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -469,7 +475,7 @@ mod tests {
         assert_eq!((batch.width, batch.height), (4000, 3000));
         assert_eq!(batch.exif, single.exif);
         let (Pixels::Rgb(a), Pixels::Rgb(b)) = (single.pixels, batch.pixels) else {
-            panic!("不透明 HEIC 应解码为 RGB");
+            panic!("opaque HEIC should decode to RGB");
         };
         assert!(a == b);
     }
@@ -507,10 +513,10 @@ mod tests {
         for ((width, height), max_edge, expected) in [
             ((80, 40), 40, Some((40, 20))),
             ((30, 90), 45, Some((15, 45))),
-            // 短边四舍五入，至少留 1 像素
+            // The short edge is rounded and keeps at least 1 pixel
             ((100, 33), 50, Some((50, 17))),
             ((200, 1), 10, Some((10, 1))),
-            // 不超过上限的原样不动，不放大
+            // Images within the limit are left alone
             ((80, 40), 80, None),
             ((80, 40), 200, None),
         ] {
@@ -533,7 +539,7 @@ mod tests {
         }
     }
 
-    /// image 的 Lanczos3，按预乘 alpha 缩放
+    /// Lanczos3 from `image` on premultiplied alpha
     fn reference(rgba: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
         let img = RgbaImage::from_raw(from.0, from.1, rgba.to_vec()).unwrap();
         let mut img = DynamicImage::ImageRgba8(img).into_rgba32f();
@@ -565,7 +571,7 @@ mod tests {
             ((50, 37), (49, 36)),
             ((200, 3), (10, 1)),
         ] {
-            // 一张不透明，一张 alpha 沿横向平缓变化
+            // One opaque, one whose alpha changes slowly along x
             for opaque in [true, false] {
                 let rgba: Vec<u8> = (0..from.0 * from.1)
                     .flat_map(|i| {
@@ -599,7 +605,7 @@ mod tests {
 
     #[test]
     fn shrink_to_edge_keeps_colors_next_to_transparency() {
-        // 左 7 列不透明、右 5 列透明黑：不按预乘 alpha 重采样，交界处会掺进黑色
+        // 7 opaque columns next to 5 of transparent black, which must not darken the border
         let rgba = (0..12 * 3)
             .flat_map(|i| {
                 if i % 12 < 7 {
@@ -624,7 +630,7 @@ mod tests {
 
     #[test]
     fn shrink_to_edge_measures_the_upright_image_and_updates_metadata() {
-        // ImageWidth=80、ImageLength=40、Orientation=6：转正后是 40×80 的竖图
+        // ImageWidth=80, ImageLength=40, Orientation=6: 40×80 when upright
         const TIFF: &[u8] = b"II*\0\x08\0\0\0\x03\0\
             \0\x01\x03\0\x01\0\0\0\x50\0\0\0\
             \x01\x01\x03\0\x01\0\0\0\x28\0\0\0\
@@ -647,7 +653,7 @@ mod tests {
             Orientation::from_exif_chunk(&exif),
             Some(Orientation::NoTransforms)
         );
-        // 两个尺寸条目的值分别在第 18、30 字节
+        // The two size entries hold their values at bytes 18 and 30
         assert_eq!((exif[18], exif[30]), (20, 40));
         assert_eq!(
             String::from_utf8(out.xmp.unwrap()).unwrap(),

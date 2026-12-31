@@ -2,109 +2,109 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 
-/// 压缩 PNG / JPEG / HEIC / WebP 图片
+/// Compress PNG, JPEG, HEIC and WebP images
 ///
-/// 默认按 -q 75 压缩；给出 -s 时，找不超过该大小的最高质量
+/// Compresses at -q 75 by default; with -s, finds the highest quality that fits the size
 ///
-/// 默认输出与输入同格式，HEIC 转成 JPEG
+/// The output keeps the input format by default, except that HEIC becomes JPEG
 #[derive(Debug, Parser)]
 #[command(name = "sqz", version)]
 pub struct Cli {
-    /// 输入文件，可传多个，支持 * 和 ? 通配符
+    /// Input files, with * and ? as wildcards
     #[arg(required = true)]
     pub inputs: Vec<PathBuf>,
 
-    /// 输出文件，仅限单个输入；未指定 -f 时按扩展名定格式
+    /// Output file, for a single input; its extension sets the format unless -f is given
     #[arg(short, long, conflicts_with = "out_dir")]
     pub output: Option<PathBuf>,
 
-    /// 输出目录，默认是输入文件所在目录
+    /// Output directory, by default that of the input file
     #[arg(short = 'd', long)]
     pub out_dir: Option<PathBuf>,
 
-    /// 输出文件名后缀，默认 .min，用 -d 时默认为空
+    /// Suffix for output file names, default .min, or none with -d
     #[arg(long)]
     pub suffix: Option<String>,
 
-    /// 输出格式
+    /// Output format
     #[arg(short, long, value_enum, ignore_case = true, default_value_t = FormatArg::Auto)]
     pub format: FormatArg,
 
-    /// 只转格式不降质：PNG、WebP 无损，JPEG 用 q100；须用 -f 或 -o 的扩展名指定格式
+    /// Convert without reducing quality: PNG and WebP lossless, JPEG at q100; needs a format from -f or the extension of -o
     #[arg(short, long, conflicts_with_all = ["quality", "max_size", "min_quality", "best_effort", "colors", "dither"])]
     pub convert_only: bool,
 
-    /// 输出长边的像素上限，超过时等比缩小，不放大；长边按转正后的画面算
+    /// Longest edge of the upright output in pixels; larger images are scaled down, smaller ones are left alone
     #[arg(short = 'e', long, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_edge: Option<u32>,
 
-    /// 质量 0-100，默认 75，PNG 的 100 是无损；与 -s 同用时是质量上限，默认 JPEG/WebP 95、PNG 100
+    /// Quality 0-100, default 75, where 100 is lossless for PNG; with -s it is the upper limit, default 95 for JPEG/WebP and 100 for PNG
     #[arg(short, long, value_parser = clap::value_parser!(u8).range(0..=100))]
     pub quality: Option<u8>,
 
-    /// 输出大小上限，如 500KB、1.5MB、300KiB；KB=1000，KiB=1024
+    /// Maximum output size, such as 500KB, 1.5MB or 300KiB; KB=1000, KiB=1024
     #[arg(short = 's', long, value_parser = parse_size)]
     pub max_size: Option<u64>,
 
-    /// -s 搜索的质量下限，默认 JPEG/WebP 1、PNG 30；PNG 低于 30 颜色严重失真
+    /// Lowest quality for the -s search, default 1 for JPEG/WebP and 30 for PNG, whose colors degrade badly below that
     #[arg(short = 'Q', long, value_parser = clap::value_parser!(u8).range(0..=100))]
     pub min_quality: Option<u8>,
 
-    /// 达不到 -s 时仍写出最小的结果，默认报错不写
+    /// Write the smallest result when -s cannot be met, instead of failing without output
     #[arg(short, long)]
     pub best_effort: bool,
 
-    /// JPEG 色度采样
+    /// JPEG chroma subsampling
     #[arg(long, value_enum, default_value_t = Chroma::C420)]
     pub chroma: Chroma,
 
-    /// 透明图片转 JPEG 时的底色，十六进制 RGB
+    /// Background for transparent images converted to JPEG, in hex RGB
     #[arg(long, default_value = "ffffff", value_parser = parse_color)]
     pub background: Rgb,
 
-    /// PNG 有损压缩的最大颜色数 2-256
+    /// Maximum number of colors for lossy PNG, 2-256
     #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(2..=256))]
     pub colors: u32,
 
-    /// PNG 有损压缩的抖动强度 0-1，默认 1；未指定且达不到 -s 时会关掉抖动重试
+    /// Dithering strength for lossy PNG, 0-1, default 1; if not given, -s retries without dithering when it cannot be met
     #[arg(long, value_parser = parse_unit)]
     pub dither: Option<f32>,
 
-    /// 不保留 ICC、EXIF、XMP
+    /// Drop ICC, EXIF and XMP
     #[arg(short = 'x', long)]
     pub strip_all: bool,
 
-    /// 不保留 ICC
+    /// Drop ICC
     #[arg(long)]
     pub strip_icc: bool,
 
-    /// 不保留 EXIF
+    /// Drop EXIF
     #[arg(long)]
     pub strip_exif: bool,
 
-    /// 不保留 XMP
+    /// Drop XMP
     #[arg(long)]
     pub strip_xmp: bool,
 
-    /// 同格式输出不比原文件小时仍写出，默认改为复制原文件
+    /// Write a same-format result even if it is not smaller, instead of copying the original
     #[arg(long)]
     pub allow_larger: bool,
 
-    /// 允许覆盖已有的输出文件，包括输入文件本身
+    /// Overwrite existing output files, including the input file itself
     #[arg(short = 'y', long)]
     pub overwrite: bool,
 
-    /// 并行线程数，默认为 CPU 核数
+    /// Number of threads, by default one per logical CPU
     #[arg(short, long)]
     pub jobs: Option<usize>,
 
-    /// 以 JSON 输出结果
+    /// Print the results as JSON
     #[arg(long)]
     pub json: bool,
 }
 
 impl Cli {
-    /// 依次是 ICC、EXIF、XMP
+    /// In the order ICC, EXIF, XMP
     pub fn strips(&self) -> (bool, bool, bool) {
         (
             self.strip_all || self.strip_icc,
@@ -125,10 +125,10 @@ pub enum FormatArg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Chroma {
-    /// 4:2:0，体积小，适合照片
+    /// 4:2:0, smaller, for photos
     #[value(name = "420")]
     C420,
-    /// 4:4:4，保留全部色度，适合文字、线条
+    /// 4:4:4, full chroma, for text and line art
     #[value(name = "444")]
     C444,
 }
@@ -142,7 +142,7 @@ fn parse_size(s: &str) -> Result<u64, String> {
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
-    let value: f64 = num.parse().map_err(|_| format!("无效的大小：{s}"))?;
+    let value: f64 = num.parse().map_err(|_| format!("invalid size: {s}"))?;
     let unit_bytes: f64 = match unit.trim().to_ascii_lowercase().as_str() {
         "" | "b" => 1.0,
         "k" | "kb" => 1e3,
@@ -151,20 +151,20 @@ fn parse_size(s: &str) -> Result<u64, String> {
         "mib" => 1024.0 * 1024.0,
         other => {
             return Err(format!(
-                "无法识别的单位 {other:?}，可用 B、KB、MB、KiB、MiB"
+                "unknown unit {other:?}, expected B, KB, MB, KiB or MiB"
             ));
         }
     };
     let bytes = (value * unit_bytes).floor();
     if bytes < 1.0 {
-        return Err("大小必须至少 1 字节".into());
+        return Err("the size must be at least 1 byte".into());
     }
     Ok(bytes as u64)
 }
 
 fn parse_color(s: &str) -> Result<Rgb, String> {
     let hex = s.trim().trim_start_matches('#');
-    let err = || format!("无效的颜色 {s:?}，应为 6 位十六进制，如 ffffff");
+    let err = || format!("invalid color {s:?}, expected 6 hex digits such as ffffff");
     if hex.len() != 6 {
         return Err(err());
     }
@@ -173,11 +173,11 @@ fn parse_color(s: &str) -> Result<Rgb, String> {
 }
 
 fn parse_unit(s: &str) -> Result<f32, String> {
-    let v: f32 = s.parse().map_err(|_| format!("无效的数值：{s}"))?;
+    let v: f32 = s.parse().map_err(|_| format!("invalid number: {s}"))?;
     if (0.0..=1.0).contains(&v) {
         Ok(v)
     } else {
-        Err("取值范围为 0-1".into())
+        Err("must be between 0 and 1".into())
     }
 }
 

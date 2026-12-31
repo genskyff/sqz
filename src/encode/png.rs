@@ -10,24 +10,24 @@ use rayon::prelude::*;
 use super::{icc_matches, is_gray, is_opaque};
 use crate::meta::Metadata;
 
-/// 有损先估算再定稿，无损直接定稿，超限即停
+/// A search only estimates lossy sizes, but finalizes lossless ones unless they exceed `cap`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
     Search { cap: u64 },
     Final,
 }
 
-/// 更低的档位排序和最高档对不上，会挑错滤波器
+/// Lower levels rank filters differently from the best level and pick the wrong one
 const PROBE_LEVEL: u8 = 6;
 const BEST_LEVEL: u8 = 9;
 
-/// 高压缩比时值得再试最高档
+/// From this compression ratio on, the best level is always worth a try
 const COMPRESSIBLE_RATIO: usize = 16;
 
-/// 低压缩比且远超上限时跳过最高档
+/// Below that ratio, skip the best level if the trial exceeds the limit by this factor
 const HOPELESS_MARGIN: f64 = 1.3;
 
-/// 超过 `limit` 字节就报错，让压缩中途停下
+/// Fails beyond `limit` bytes to stop the compressor early
 struct Capped {
     out: Vec<u8>,
     limit: usize,
@@ -63,7 +63,8 @@ fn zlib_within(
 }
 
 fn zlib(data: &[u8], level: u8) -> Vec<u8> {
-    zlib_within(level, usize::MAX, |w| w.write_all(data)).expect("不设上限就不会中止")
+    zlib_within(level, usize::MAX, |w| w.write_all(data))
+        .expect("nothing stops an unlimited encoder")
 }
 
 const COLOR_GRAY: u8 = 0;
@@ -72,7 +73,7 @@ const COLOR_INDEXED: u8 = 3;
 const COLOR_GRAY_ALPHA: u8 = 4;
 const COLOR_RGBA: u8 = 6;
 
-/// 定稿复用滤波结果，最高档更小时才替换 IDAT
+/// Filtered rows of a search step, kept so that finalizing only has to recompress them
 struct Probe {
     quality: u8,
     filtered: Vec<u8>,
@@ -106,7 +107,7 @@ impl Probes {
             }
             return;
         }
-        // 爬升从最低超限档开始，复测从最高档开始
+        // Climbing starts at the lowest quality over the cap, retesting at the highest
         let i = self
             .over
             .partition_point(|(p, _)| p.quality < probe.quality);
@@ -144,7 +145,7 @@ impl<'a> PngJob<'a> {
         dither: f32,
         meta: Metadata<'a>,
     ) -> Self {
-        // 全透明像素的 RGB 看不见，置零利于压缩
+        // The RGB of fully transparent pixels is invisible and compresses best as zeros
         for p in rgba.as_chunks_mut::<4>().0 {
             if p[3] == 0 {
                 p[..3].fill(0);
@@ -202,7 +203,7 @@ impl<'a> PngJob<'a> {
         if let Some(p) = probe.filter(|p| p.quality == quality) {
             return Ok(p.refine(searched));
         }
-        // 体积非单调时，缓存的质量可能高于搜索结果
+        // Sizes are not monotonic, so the cached quality may be above the one found
         let refined = self.encode(quality, Effort::Final)?;
         Ok(if refined.len() < searched.len() {
             refined
@@ -214,7 +215,7 @@ impl<'a> PngJob<'a> {
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn quantize(&self, quality: u8) -> Result<Raster> {
         let pixels = bytemuck::cast_slice(&self.rgba);
-        let quant_err = |e: imagequant::Error| anyhow!("PNG 量化失败：{e}");
+        let quant_err = |e: imagequant::Error| anyhow!("cannot quantize PNG: {e}");
         let mut attr = imagequant::new();
         attr.set_max_colors(self.max_colors).map_err(quant_err)?;
         attr.set_quality(0, quality).map_err(quant_err)?;
@@ -251,7 +252,7 @@ impl<'a> PngJob<'a> {
                 (r, idat)
             })
             .min_by_key(|(_, idat)| idat.len())
-            .expect("至少有一个候选");
+            .expect("there is at least one candidate");
         let mut png = header(&raster, self.width, self.height, idat.len(), self.meta);
         finish(&mut png, &idat);
         png
@@ -261,7 +262,7 @@ impl<'a> PngJob<'a> {
 struct Raster {
     color_type: u8,
     bit_depth: u8,
-    /// 滤波用的左侧像素距离，不足 1 字节按 1 算
+    /// Bytes to the left neighbor when filtering, at least 1
     filter_bpp: usize,
     row_bytes: usize,
     rows: Vec<u8>,
@@ -305,7 +306,7 @@ impl Raster {
         }
     }
 
-    /// 半透明色排在前面，tRNS 才能截短
+    /// Translucent colors go first so that tRNS can stop early
     fn indexed(palette: &[[u8; 4]], mut indices: Vec<u8>, width: u32) -> Self {
         let mut used = [false; 256];
         for &i in &indices {
@@ -400,7 +401,7 @@ fn exact_palette(rgba: &[u8]) -> Option<(Vec<[u8; 4]>, Vec<u8>)> {
 #[derive(Debug, Clone, Copy)]
 enum Filter {
     Fixed(u8),
-    /// 每行选绝对值和最小的滤波器
+    /// The filter with the smallest sum of absolute values in each row
     MinSum,
 }
 
@@ -414,7 +415,7 @@ const ALL_FILTERS: [Filter; 6] = [
 ];
 const INDEXED_FILTERS: [Filter; 2] = [Filter::Fixed(0), Filter::MinSum];
 
-/// 保留最小的 IDAT 和对应的滤波结果
+/// The filtered rows that compress best and their IDAT
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn compress(raster: &Raster, refine_limit: Option<usize>) -> (Vec<u8>, Vec<u8>) {
     let filters: &[Filter] = if raster.color_type == COLOR_INDEXED || raster.bit_depth < 8 {
@@ -424,20 +425,20 @@ fn compress(raster: &Raster, refine_limit: Option<usize>) -> (Vec<u8>, Vec<u8>) 
     };
     let buffered = |filter| {
         let mut out = Vec::with_capacity(raster.rows.len() + raster.rows.len() / raster.row_bytes);
-        apply_filter(raster, filter, &mut out).expect("写入 Vec 不会失败");
+        apply_filter(raster, filter, &mut out).expect("writing to a Vec cannot fail");
         out
     };
-    // 索引图通常不滤波更小，提前压最高档，仍按试探档选滤波器
+    // Indexed images are usually smallest unfiltered, so start the best level on that early
     let speculate = raster.color_type == COLOR_INDEXED
         && refine_limit == Some(usize::MAX)
         && rayon::current_num_threads() >= 3;
     let (filter, filtered, trial, best) = filters
         .par_iter()
         .map(|&f| {
-            // 固定滤波按需重算，MinSum 开销较大，保留结果
+            // Fixed filters are cheap to repeat; MinSum is not, so keep its rows
             if raster.color_type != COLOR_INDEXED && matches!(f, Filter::Fixed(_)) {
                 let trial = zlib_within(PROBE_LEVEL, usize::MAX, |w| apply_filter(raster, f, w))
-                    .expect("不设上限就不会中止");
+                    .expect("nothing stops an unlimited encoder");
                 (f, None, trial, None)
             } else {
                 let filtered = buffered(f);
@@ -451,7 +452,7 @@ fn compress(raster: &Raster, refine_limit: Option<usize>) -> (Vec<u8>, Vec<u8>) 
             }
         })
         .min_by_key(|(_, _, z, _)| z.len())
-        .expect("至少有一个滤波策略");
+        .expect("there is at least one filter");
     let filtered = filtered.unwrap_or_else(|| buffered(filter));
     let idat = match (refine_limit, best) {
         (_, Some(best)) if best.len() < trial.len() => best,
@@ -512,7 +513,7 @@ fn apply_filter(raster: &Raster, filter: Filter, out: &mut impl Write) -> io::Re
 }
 
 fn filter_row(t: u8, row: &[u8], prev: &[u8], bpp: usize, out: &mut [u8]) {
-    // 开头 bpp 个字节左边没有像素；分开处理，主循环没有分支才能向量化
+    // The first bpp bytes have no left neighbor; without that branch the main loop vectorizes
     for i in 0..bpp {
         let predicted = match t {
             0 | 1 => 0,
@@ -521,7 +522,7 @@ fn filter_row(t: u8, row: &[u8], prev: &[u8], bpp: usize, out: &mut [u8]) {
         };
         out[i] = row[i].wrapping_sub(predicted);
     }
-    // row、prev 从头对齐，就是左侧和左上的像素
+    // row and prev from their start are the left and upper left neighbors
     let body = out[bpp..]
         .iter_mut()
         .zip(&row[bpp..])
@@ -562,13 +563,13 @@ fn header(raster: &Raster, width: u32, height: u32, idat_len: usize, meta: Metad
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    // 位深、颜色类型、压缩方式、滤波方式、隔行
+    // Bit depth, color type, compression, filter, interlace
     ihdr.extend_from_slice(&[raster.bit_depth, raster.color_type, 0, 0, 0]);
     write_chunk(&mut out, b"IHDR", &ihdr);
 
     let gray = matches!(raster.color_type, COLOR_GRAY | COLOR_GRAY_ALPHA);
     if let Some(icc) = meta.icc.filter(|icc| icc_matches(icc, gray)) {
-        // 配置名 + NUL + 压缩方式 0
+        // Profile name, NUL, compression method
         let mut iccp = b"ICC Profile\0\0".to_vec();
         iccp.extend_from_slice(&zlib(icc, BEST_LEVEL));
         write_chunk(&mut out, b"iCCP", &iccp);
@@ -577,7 +578,7 @@ fn header(raster: &Raster, width: u32, height: u32, idat_len: usize, meta: Metad
         write_chunk(&mut out, b"eXIf", exif);
     }
     if let Some(xmp) = meta.xmp {
-        // 关键字 + NUL + 不压缩 + 压缩方式 0 + 空语言标签 NUL + 空译名 NUL；XMP 规范要求不压缩
+        // Keyword, NUL, no compression as XMP requires, method, empty language tag and translation
         let mut itxt = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
         itxt.extend_from_slice(xmp);
         write_chunk(&mut out, b"iTXt", &itxt);
@@ -649,7 +650,7 @@ mod tests {
 
     #[test]
     fn lossless_roundtrip_palette_with_alpha() {
-        // 2 位调色板，宽度不是 4 的倍数，覆盖行尾填充
+        // A 2-bit palette whose rows end in padding
         let colors = [[255, 0, 0, 255], [0, 0, 255, 128], [0, 0, 0, 0]];
         let src: Vec<u8> = (0..13 * 5).flat_map(|i| colors[i % 3]).collect();
         let png = PngJob::new(13, 5, src.clone(), 256, 1.0, Metadata::default())
@@ -669,7 +670,7 @@ mod tests {
         }
     }
 
-    /// 随机色块平铺：试探档位比最高档大四成以上
+    /// Tiled random blocks, over 40% larger at the trial level than at the best level
     fn tiles(width: u32, height: u32) -> Vec<u8> {
         let mut state = 5u32;
         let tile: Vec<u8> = (0..16 * 16)
@@ -690,7 +691,7 @@ mod tests {
     fn lossless_search_settles_within_cap() {
         let job = PngJob::new(480, 360, tiles(480, 360), 256, 1.0, Metadata::default());
         let best = job.encode(100, Effort::Final).unwrap();
-        // 上限为 0 拿到试探结果；它比定稿大出 HOPELESS_MARGIN，下面才不是靠余量过关
+        // A cap of 0 yields the trial, too large for HOPELESS_MARGIN to let the checks below pass
         let estimate = job.encode(100, Effort::Search { cap: 0 }).unwrap();
         assert!(estimate.len() as f64 > best.len() as f64 * HOPELESS_MARGIN);
 
@@ -767,7 +768,7 @@ mod tests {
         };
         let job = PngJob::new(8, 4, gradient(8, 4), 256, 1.0, meta);
         for quality in [100, 50] {
-            // 读回时转了方向，说明 EXIF 写进去了
+            // Reading it back rotates it, so EXIF was written
             let out = decode(&job.encode(quality, Effort::Final).unwrap(), 1).unwrap();
             assert_eq!((out.width, out.height), (4, 8));
             assert!(out.exif.is_some());

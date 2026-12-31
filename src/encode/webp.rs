@@ -15,7 +15,7 @@ pub struct WebpJob<'a> {
 
 impl<'a> WebpJob<'a> {
     pub fn new(width: u32, height: u32, pixels: Pixels, meta: Metadata<'a>) -> Self {
-        // 给了 alpha 通道编码器就会单独存一份
+        // The encoder stores an alpha channel whenever it is given one
         let (pixels, layout) = match pixels {
             Pixels::Rgb(rgb) => (rgb, PixelLayout::Rgb8),
             Pixels::Rgba(rgba) if is_opaque(&rgba) => {
@@ -68,7 +68,9 @@ impl<'a> WebpJob<'a> {
         if let Some(xmp) = self.meta.xmp {
             request = request.with_xmp(xmp);
         }
-        request.encode().map_err(|e| anyhow!("WebP 编码失败：{e}"))
+        request
+            .encode()
+            .map_err(|e| anyhow!("cannot encode WebP: {e}"))
     }
 }
 
@@ -140,7 +142,7 @@ mod tests {
         };
         let job = WebpJob::new(8, 4, Pixels::Rgba(gradient(8, 4, 255)), meta);
         for webp in [job.encode(80).unwrap(), job.lossless().unwrap()] {
-            // 读回时转了方向，说明 EXIF 写进去了
+            // Reading it back rotates it, so EXIF was written
             let out = decode(&webp, 1).unwrap();
             assert_eq!((out.width, out.height), (4, 8));
             assert!(out.exif.is_some());
