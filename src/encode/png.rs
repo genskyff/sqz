@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, anyhow};
 use flate2::Compression;
@@ -29,15 +30,15 @@ const COMPRESSIBLE_RATIO: usize = 16;
 /// Below that ratio, skip the best level if the trial exceeds the limit by this factor
 const HOPELESS_MARGIN: f64 = 1.3;
 
-/// Fails beyond `limit` bytes to stop the compressor early
-struct Capped {
+/// Fails beyond `limit` bytes, which can drop at any time, to stop the compressor early
+struct Capped<'a> {
     out: Vec<u8>,
-    limit: usize,
+    limit: &'a AtomicUsize,
 }
 
-impl Write for Capped {
+impl Write for Capped<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.out.len() + buf.len() > self.limit {
+        if self.out.len() + buf.len() > self.limit.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         self.out.extend_from_slice(buf);
@@ -52,7 +53,7 @@ impl Write for Capped {
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn zlib_within(
     level: u8,
-    limit: usize,
+    limit: &AtomicUsize,
     write: impl FnOnce(&mut ZlibEncoder<Capped>) -> io::Result<()>,
 ) -> Option<Vec<u8>> {
     let sink = Capped {
@@ -64,8 +65,8 @@ fn zlib_within(
     Some(encoder.finish().ok()?.out)
 }
 
-fn zlib(data: &[u8], level: u8) -> Vec<u8> {
-    zlib_within(level, usize::MAX, |w| w.write_all(data))
+fn zlib(level: u8, write: impl FnOnce(&mut ZlibEncoder<Capped>) -> io::Result<()>) -> Vec<u8> {
+    zlib_within(level, &AtomicUsize::new(usize::MAX), write)
         .expect("nothing stops an unlimited encoder")
 }
 
@@ -85,9 +86,8 @@ struct Probe {
 
 impl Probe {
     fn finalize(self) -> Vec<u8> {
-        let limit = self.idat.len() - 1;
-        let best = zlib_within(BEST_LEVEL, limit, |w| w.write_all(&self.filtered));
-        assemble(&self.head, &best.unwrap_or(self.idat))
+        let (rows, idat) = (&self.filtered, self.idat);
+        assemble(&self.head, &refine_idat(rows, idat, usize::MAX, rows.len()))
     }
 }
 
@@ -246,9 +246,9 @@ impl PngJob {
 
         let gray = matches!(raster.color_type, COLOR_GRAY | COLOR_GRAY_ALPHA);
         if let Some(icc) = self.meta.icc.as_ref().filter(|p| icc_matches(p, gray)) {
+            let icc = zlib(BEST_LEVEL, |w| w.write_all(icc));
             // Profile name, NUL, compression method
-            let name = b"ICC Profile\0\0";
-            write_chunk(&mut out, b"iCCP", &[name, &zlib(icc, BEST_LEVEL)]);
+            write_chunk(&mut out, b"iCCP", &[b"ICC Profile\0\0", &icc]);
         }
         if let Some(exif) = &self.meta.exif {
             write_chunk(&mut out, b"eXIf", &[exif]);
@@ -279,6 +279,10 @@ struct Raster<'a> {
 }
 
 impl<'a> Raster<'a> {
+    fn height(&self) -> usize {
+        self.rows.len() / self.row_bytes
+    }
+
     fn truecolor(rgba: &'a [u8], width: u32, gray: bool, opaque: bool) -> Self {
         let (color_type, filter_bpp, rows) = match (gray, opaque) {
             (true, true) => (COLOR_GRAY, 1, map_pixels(rgba, |[v, _, _, _]| [v]).into()),
@@ -392,7 +396,7 @@ fn exact_palette(rgba: &[u8]) -> Option<(Vec<[u8; 4]>, Vec<u8>)> {
     Some((palette, indices))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Filter {
     Fixed(u8),
     /// The filter with the smallest sum of absolute values in each row
@@ -413,45 +417,61 @@ const INDEXED_FILTERS: [Filter; 2] = [Filter::Fixed(0), Filter::MinSum];
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn compress(raster: &Raster, refine_limit: Option<usize>) -> (Vec<u8>, Vec<u8>) {
     let indexed = raster.color_type == COLOR_INDEXED;
-    let filters: &[Filter] = if indexed {
-        &INDEXED_FILTERS
+    let (filters, favorite): (&[Filter], _) = if indexed {
+        (&INDEXED_FILTERS, Filter::Fixed(0))
     } else {
-        &ALL_FILTERS
+        (&ALL_FILTERS, Filter::MinSum)
     };
-    let buffered = |filter| {
-        let mut out = Vec::with_capacity(raster.rows.len() + raster.rows.len() / raster.row_bytes);
-        apply_filter(raster, filter, &mut out).expect("writing to a Vec cannot fail");
-        out
+    let favored = filter_rows(raster, favorite);
+    let trial = |&filter: &Filter| {
+        let idat = if filter == favorite {
+            zlib(PROBE_LEVEL, |w| w.write_all(&favored))
+        } else if indexed {
+            zlib(PROBE_LEVEL, |w| w.write_all(&filter_rows(raster, filter)))
+        } else {
+            // Buffering the rows of all six filters would take several times the image
+            zlib(PROBE_LEVEL, |w| stream_rows(raster, filter, w))
+        };
+        (filter, idat)
     };
-    // Indexed images are usually smallest unfiltered, so start the best level on that early
+
+    // The best level starts on the favorite during the trials and stops if another filter wins
+    let limit = AtomicUsize::new(usize::MAX);
+    let trials = || {
+        let (filter, idat) = filters
+            .par_iter()
+            .map(trial)
+            .min_by_key(|(_, idat)| idat.len())
+            .expect("there is at least one filter");
+        let useful = if filter == favorite {
+            idat.len() - 1
+        } else {
+            0
+        };
+        limit.store(useful, Ordering::Relaxed);
+        (filter, idat)
+    };
+    let early = || zlib_within(BEST_LEVEL, &limit, |w| w.write_all(&favored));
     let speculate =
-        indexed && refine_limit == Some(usize::MAX) && rayon::current_num_threads() >= 3;
-    let (filter, filtered, trial, best) = filters
-        .par_iter()
-        .map(|&f| {
-            // Fixed filters are cheap to repeat; MinSum is not, so keep its rows
-            if !indexed && matches!(f, Filter::Fixed(_)) {
-                let trial = zlib_within(PROBE_LEVEL, usize::MAX, |w| apply_filter(raster, f, w))
-                    .expect("nothing stops an unlimited encoder");
-                (f, None, trial, None)
-            } else {
-                let filtered = buffered(f);
-                let probe = || zlib(&filtered, PROBE_LEVEL);
-                let (trial, best) = if speculate && matches!(f, Filter::Fixed(0)) {
-                    rayon::join(probe, || Some(zlib(&filtered, BEST_LEVEL)))
-                } else {
-                    (probe(), None)
-                };
-                (f, Some(filtered), trial, best)
-            }
-        })
-        .min_by_key(|(_, _, z, _)| z.len())
-        .expect("there is at least one filter");
-    let filtered = filtered.unwrap_or_else(|| buffered(filter));
-    let idat = match (refine_limit, best) {
-        (_, Some(best)) if best.len() < trial.len() => best,
-        (Some(limit), None) => refine_idat(&filtered, trial, limit, raster.rows.len()),
-        _ => trial,
+        refine_limit == Some(usize::MAX) && rayon::current_num_threads() > filters.len();
+    let ((filter, trial), best) = if speculate {
+        rayon::join(trials, early)
+    } else {
+        (trials(), None)
+    };
+
+    if speculate && filter == favorite {
+        let idat = best.filter(|b| b.len() < trial.len()).unwrap_or(trial);
+        return (favored, idat);
+    }
+    let filtered = if filter == favorite {
+        favored
+    } else {
+        filter_rows(raster, filter)
+    };
+    let idat = match refine_limit {
+        Some(limit) => refine_idat(&filtered, trial, limit, raster.rows.len()),
+        None => trial,
     };
     (filtered, idat)
 }
@@ -461,52 +481,62 @@ fn refine_idat(filtered: &[u8], trial: Vec<u8>, limit: usize, raw_len: usize) ->
     if !compressible && trial.len() as f64 > limit as f64 * HOPELESS_MARGIN {
         return trial;
     }
-    let limit = limit.min(trial.len() - 1);
-    zlib_within(BEST_LEVEL, limit, |w| w.write_all(filtered)).unwrap_or(trial)
+    let limit = AtomicUsize::new(limit.min(trial.len() - 1));
+    zlib_within(BEST_LEVEL, &limit, |w| w.write_all(filtered)).unwrap_or(trial)
 }
 
-fn apply_filter(raster: &Raster, filter: Filter, out: &mut impl Write) -> io::Result<()> {
-    let rb = raster.row_bytes;
-    let bpp = raster.filter_bpp;
-    let height = raster.rows.len() / rb;
-    let zero = vec![0u8; rb];
-    let mut scratch = vec![0u8; rb + 1];
-    let mut best = vec![0u8; rb + 1];
-    for y in 0..height {
-        let row = &raster.rows[y * rb..(y + 1) * rb];
-        let prev = if y == 0 {
-            &zero[..]
-        } else {
-            &raster.rows[(y - 1) * rb..y * rb]
-        };
-        match filter {
-            Filter::Fixed(t) => {
-                scratch[0] = t;
-                filter_row(t, row, prev, bpp, &mut scratch[1..]);
-                out.write_all(&scratch)?;
-            }
-            Filter::MinSum => {
-                let mut best_score = u64::MAX;
-                for t in 0..5 {
-                    filter_row(t, row, prev, bpp, &mut scratch[1..]);
-                    let score = scratch[1..]
-                        .iter()
-                        .map(|&b| u64::from((b as i8).unsigned_abs()))
-                        .sum();
-                    if score < best_score {
-                        best_score = score;
-                        scratch[0] = t;
-                        std::mem::swap(&mut best, &mut scratch);
-                    }
+fn filter_rows(raster: &Raster, filter: Filter) -> Vec<u8> {
+    let stride = raster.row_bytes + 1;
+    let mut out = vec![0; stride * raster.height()];
+    out.par_chunks_exact_mut(stride)
+        .enumerate()
+        .for_each_init(Vec::new, |scratch, (y, out)| {
+            filter_row(raster, filter, y, out, scratch);
+        });
+    out
+}
+
+fn stream_rows(raster: &Raster, filter: Filter, out: &mut impl Write) -> io::Result<()> {
+    let mut row = vec![0; raster.row_bytes + 1];
+    let mut scratch = Vec::new();
+    (0..raster.height()).try_for_each(|y| {
+        filter_row(raster, filter, y, &mut row, &mut scratch);
+        out.write_all(&row)
+    })
+}
+
+fn filter_row(raster: &Raster, filter: Filter, y: usize, out: &mut [u8], scratch: &mut Vec<u8>) {
+    let len = raster.row_bytes;
+    let row = &raster.rows[y * len..][..len];
+    let above: Cow<[u8]> = match y {
+        0 => vec![0; len].into(),
+        _ => raster.rows[(y - 1) * len..][..len].into(),
+    };
+    match filter {
+        Filter::Fixed(t) => {
+            out[0] = t;
+            apply_filter(t, row, &above, raster.filter_bpp, &mut out[1..]);
+        }
+        Filter::MinSum => {
+            scratch.resize(len, 0);
+            let mut best_score = u64::MAX;
+            for t in 0..5 {
+                apply_filter(t, row, &above, raster.filter_bpp, scratch);
+                let score = scratch
+                    .iter()
+                    .map(|&b| u64::from((b as i8).unsigned_abs()))
+                    .sum();
+                if score < best_score {
+                    best_score = score;
+                    out[0] = t;
+                    out[1..].copy_from_slice(scratch);
                 }
-                out.write_all(&best)?;
             }
         }
     }
-    Ok(())
 }
 
-fn filter_row(t: u8, row: &[u8], prev: &[u8], bpp: usize, out: &mut [u8]) {
+fn apply_filter(t: u8, row: &[u8], prev: &[u8], bpp: usize, out: &mut [u8]) {
     // The first bpp bytes have no left neighbor; handled apart, they leave the main loop free to vectorize
     for i in 0..bpp {
         let predicted = match t {
