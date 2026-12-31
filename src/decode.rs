@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use heic::heif::{FourCC, HeifContainer, Item, ItemType, Transform};
 use heic::{DecoderConfig, PixelLayout};
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage, RgbaImage};
 use rayon::prelude::*;
 
 use crate::meta::{
@@ -83,11 +83,24 @@ impl Decoded {
         exif: Option<&[u8]>,
         xmp: Option<&[u8]>,
     ) -> Self {
-        img.apply_orientation(orientation);
-        let (width, height) = (img.width(), img.height());
-        let pixels = Pixels::Rgba(img.into_rgba8().into_raw());
-        let regions = Reorientation::from_exif(orientation.to_exif());
-        Self::new(width, height, pixels, icc, exif, xmp, regions)
+        let turn = Reorientation::from_exif(orientation.to_exif());
+        if !turn.transpose {
+            img.apply_orientation(orientation);
+        }
+        let (mut width, mut height) = (img.width(), img.height());
+        let mut pixels = if img.color().has_alpha() {
+            Pixels::Rgba(img.into_rgba8().into_raw())
+        } else {
+            Pixels::Rgb(img.into_rgb8().into_raw())
+        };
+        if turn.transpose {
+            pixels = match pixels {
+                Pixels::Rgb(rgb) => Pixels::Rgb(transpose::<3>(&rgb, width as usize, turn)),
+                Pixels::Rgba(rgba) => Pixels::Rgba(transpose::<4>(&rgba, width as usize, turn)),
+            };
+            (width, height) = (height, width);
+        }
+        Self::new(width, height, pixels, icc, exif, xmp, turn)
     }
 
     /// Scales the metadata too, and returns whether anything had to change
@@ -122,73 +135,126 @@ impl Decoded {
     }
 }
 
-/// Lanczos3 downscaling on premultiplied alpha, or transparent colors would bleed into edges
-fn resample<const C: usize>(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
-    let width = from.0 as usize;
-    let new_row = to.0 as usize * 4;
-    let columns = lanczos3_weights(from.0, to.0);
-    let rows = lanczos3_weights(from.1, to.1);
-
-    let mut narrowed = vec![0f32; new_row * from.1 as usize];
-    narrowed
-        .par_chunks_mut(new_row)
-        .zip(pixels.par_chunks(width * C))
-        .for_each_init(
-            || vec![[0f32; 4]; width],
-            |line, (out, src)| {
-                for (p, s) in line.iter_mut().zip(src.as_chunks::<C>().0) {
-                    // Rounds exactly like opaque RGBA
-                    let a = if C == 4 { f32::from(s[3]) } else { 255.0 };
-                    *p = [
-                        f32::from(s[0]) * a,
-                        f32::from(s[1]) * a,
-                        f32::from(s[2]) * a,
-                        a,
-                    ];
-                }
-                for (o, (left, weights)) in out.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
-                    let mut sum = [0f32; 4];
-                    for (p, w) in line[*left..].iter().zip(weights) {
-                        for c in 0..4 {
-                            sum[c] += p[c] * w;
-                        }
-                    }
-                    *o = sum;
-                }
-            },
-        );
-
-    let stride = to.0 as usize * C;
-    let mut out = vec![0u8; stride * to.1 as usize];
-    out.par_chunks_mut(stride).zip(&rows).for_each_init(
-        || vec![0f32; new_row],
-        |sums, (out, (top, weights))| {
-            sums.fill(0.0);
-            let lines = narrowed[top * new_row..].chunks_exact(new_row);
-            for (line, w) in lines.zip(weights) {
-                for (sum, v) in sums.iter_mut().zip(line) {
-                    *sum += v * w;
+/// Turns by 90° like `image`, but in parallel and with far fewer cache misses
+fn transpose<const C: usize>(pixels: &[u8], width: usize, turn: Reorientation) -> Vec<u8> {
+    const BAND: usize = 16;
+    let source = pixels.as_chunks::<C>().0;
+    let height = source.len() / width;
+    let mut out = vec![0; pixels.len()];
+    out.par_chunks_mut(height * C * BAND)
+        .enumerate()
+        .for_each(|(band, rows)| {
+            let rows = rows.as_chunks_mut::<C>().0;
+            for (y, line) in source.chunks_exact(width).enumerate() {
+                let to = if turn.flip_x { height - 1 - y } else { y };
+                for (i, row) in rows.chunks_exact_mut(height).enumerate() {
+                    let x = band * BAND + i;
+                    row[to] = line[if turn.flip_y { width - 1 - x } else { x }];
                 }
             }
-            let pixels = out.as_chunks_mut::<C>().0.iter_mut();
-            for (o, p) in pixels.zip(sums.as_chunks::<4>().0) {
-                let a = p[3];
-                // Fully transparent pixels stay 0, and `as` clamps Lanczos overshoot to 0-255
-                if a >= 0.5 {
-                    let color = |c: f32| (c / a + 0.5) as u8;
-                    o[..3].copy_from_slice(&[color(p[0]), color(p[1]), color(p[2])]);
-                    if C == 4 {
-                        o[3] = (a + 0.5) as u8;
-                    }
-                }
-            }
-        },
-    );
+        });
     out
 }
 
+/// Lanczos3 downscaling on premultiplied alpha, or transparent colors would bleed into edges
+fn resample<const C: usize>(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
+    const ROWS_PER_STEP: usize = 16;
+    let columns = lanczos3_weights(from.0, to.0);
+    let rows = lanczos3_weights(from.1, to.1);
+    let source_row = from.0 as usize * C;
+    let narrow_row = to.0 as usize * 4;
+    let out_row = to.0 as usize * C;
+
+    let mut out = vec![0u8; out_row * rows.len()];
+    let band = rows.len().div_ceil(rayon::current_num_threads()).max(32);
+    out.par_chunks_mut(out_row * band)
+        .zip(rows.par_chunks(band))
+        .for_each(|(out, rows)| {
+            // Only the narrowed rows in reach are kept, as all of them take far more than the image
+            let mut window: Vec<f32> = Vec::new();
+            let (mut start, mut end) = (rows[0].0, rows[0].0);
+            let mut sums = vec![0f32; narrow_row];
+            for (out, rows) in out
+                .chunks_mut(out_row * ROWS_PER_STEP)
+                .zip(rows.chunks(ROWS_PER_STEP))
+            {
+                window.drain(..(rows[0].0 - start) * narrow_row);
+                start = rows[0].0;
+                let kept = window.len();
+                let (top, weights) = &rows[rows.len() - 1];
+                let next = top + weights.len();
+                window.resize((next - start) * narrow_row, 0.0);
+                window[kept..]
+                    .par_chunks_mut(narrow_row)
+                    .zip(pixels[end * source_row..].par_chunks(source_row))
+                    .with_min_len(32)
+                    .for_each_init(
+                        || vec![[0f32; 4]; from.0 as usize],
+                        |scratch, (out, src)| narrow::<C>(src, scratch, &columns, out),
+                    );
+                end = next;
+
+                for (out, (top, weights)) in out.chunks_exact_mut(out_row).zip(rows) {
+                    sums.fill(0.0);
+                    let lines = window[(top - start) * narrow_row..].chunks_exact(narrow_row);
+                    for (line, w) in lines.zip(weights) {
+                        for (sum, v) in sums.iter_mut().zip(line) {
+                            *sum += v * w;
+                        }
+                    }
+                    unpremultiply::<C>(&sums, out);
+                }
+            }
+        });
+    out
+}
+
+type Weights = Vec<(usize, Vec<f32>)>;
+
+fn narrow<const C: usize>(
+    src: &[u8],
+    scratch: &mut [[f32; 4]],
+    columns: &Weights,
+    out: &mut [f32],
+) {
+    for (p, s) in scratch.iter_mut().zip(src.as_chunks::<C>().0) {
+        // Rounds exactly like opaque RGBA
+        let a = if C == 4 { f32::from(s[3]) } else { 255.0 };
+        *p = [
+            f32::from(s[0]) * a,
+            f32::from(s[1]) * a,
+            f32::from(s[2]) * a,
+            a,
+        ];
+    }
+    for (o, (left, weights)) in out.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
+        let mut sum = [0f32; 4];
+        for (p, w) in scratch[*left..].iter().zip(weights) {
+            for c in 0..4 {
+                sum[c] += p[c] * w;
+            }
+        }
+        *o = sum;
+    }
+}
+
+fn unpremultiply<const C: usize>(sums: &[f32], out: &mut [u8]) {
+    let pixels = out.as_chunks_mut::<C>().0.iter_mut();
+    for (o, p) in pixels.zip(sums.as_chunks::<4>().0) {
+        let a = p[3];
+        // Fully transparent pixels stay 0, and `as` clamps Lanczos overshoot to 0-255
+        if a >= 0.5 {
+            let color = |c: f32| (c / a + 0.5) as u8;
+            o[..3].copy_from_slice(&[color(p[0]), color(p[1]), color(p[2])]);
+            if C == 4 {
+                o[3] = (a + 0.5) as u8;
+            }
+        }
+    }
+}
+
 /// First input index and normalized weights per output pixel, as when `image` downscales by Lanczos3
-fn lanczos3_weights(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {
+fn lanczos3_weights(from: u32, to: u32) -> Weights {
     let sinc = |t: f32| {
         if t == 0.0 {
             1.0
@@ -388,18 +454,24 @@ fn heic_reorientation(transforms: &[Transform]) -> Reorientation {
 }
 
 fn decode_webp(data: &[u8]) -> Result<Decoded> {
-    let info =
-        zenwebp::ImageInfo::from_webp(data).map_err(|e| anyhow!("cannot parse WebP: {e}"))?;
+    let decoder = zenwebp::WebPDecoder::new(data).map_err(|e| anyhow!("cannot parse WebP: {e}"))?;
+    let info = decoder.info();
     if info.has_animation {
         bail!("animated WebP is not supported");
     }
-    let (rgba, width, height) =
-        zenwebp::oneshot::decode_rgba(data).map_err(|e| anyhow!("cannot decode WebP: {e}"))?;
-    let img =
-        RgbaImage::from_raw(width, height, rgba).context("WebP pixel data has the wrong length")?;
+    // Lossless files can have alpha their header denies, and stray frames make them look lossy
+    let img = if info.is_lossy && !info.has_alpha && decoder.num_frames() == 0 {
+        zenwebp::oneshot::decode_rgb(data)
+            .map(|(rgb, w, h)| RgbImage::from_raw(w, h, rgb).map(DynamicImage::from))
+    } else {
+        zenwebp::oneshot::decode_rgba(data)
+            .map(|(rgba, w, h)| RgbaImage::from_raw(w, h, rgba).map(DynamicImage::from))
+    }
+    .map_err(|e| anyhow!("cannot decode WebP: {e}"))?
+    .context("WebP pixel data has the wrong length")?;
     let orientation = exif_orientation(info.exif.as_deref());
     Ok(Decoded::upright(
-        img.into(),
+        img,
         orientation,
         info.icc_profile,
         info.exif.as_deref(),
@@ -474,6 +546,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn upright_matches_image() {
+        let mut noise = noise();
+        let rgba = RgbaImage::from_fn(37, 5, |_, _| [(); 4].map(|()| noise()).into());
+        let rgba = DynamicImage::from(rgba);
+        for img in [DynamicImage::from(rgba.to_rgb8()), rgba] {
+            for orientation in (1..=8).filter_map(Orientation::from_exif) {
+                let out = Decoded::upright(img.clone(), orientation, None, None, None);
+                let mut expected = img.clone();
+                expected.apply_orientation(orientation);
+                let size = (expected.width(), expected.height());
+                assert_eq!((out.width, out.height), size, "{orientation:?}");
+                assert_eq!(
+                    out.pixels.into_rgba(),
+                    expected.into_rgba8().into_raw(),
+                    "{orientation:?}"
+                );
+            }
+        }
+    }
+
     fn bare(width: u32, height: u32, rgba: Vec<u8>) -> Decoded {
         Decoded {
             width,
@@ -537,6 +630,8 @@ mod tests {
             ((67, 41), (23, 14)),
             ((50, 37), (49, 36)),
             ((200, 3), (10, 1)),
+            // Tall enough for several bands and many steps of the window
+            ((16, 400), (10, 250)),
         ] {
             for opaque in [true, false] {
                 let rgba: Vec<u8> = (0..from.0 * from.1)

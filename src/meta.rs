@@ -33,9 +33,9 @@ pub fn exif_for_output(raw: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 /// Rotation and mirroring as a transposition followed by flips
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Reorientation {
-    transpose: bool,
-    flip_x: bool,
-    flip_y: bool,
+    pub transpose: bool,
+    pub flip_x: bool,
+    pub flip_y: bool,
 }
 
 impl Reorientation {
