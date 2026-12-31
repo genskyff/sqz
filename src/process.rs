@@ -55,7 +55,7 @@ pub fn process(cli: &Cli, input: &Path, plan: &Plan, report: &mut Report) -> Res
             let quality = cli.quality.unwrap_or(DEFAULT_QUALITY);
             report.quality = Some(quality);
             report.tries = 1;
-            (encoder.encode(quality, Effort::Final)?, Status::Ok)
+            (encoder.encode_once(quality)?, Status::Ok)
         }
         Some(cap) => {
             let pixels = u64::from(width) * u64::from(height);

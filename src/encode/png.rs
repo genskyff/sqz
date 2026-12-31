@@ -167,7 +167,7 @@ impl PngJob {
 
     pub fn encode(&self, quality: u8, effort: Effort) -> Result<Vec<u8>> {
         if quality >= 100 {
-            return Ok(self.lossless(effort));
+            return Ok(self.lossless((&self.rgba).into(), effort));
         }
         if effort == Effort::Final {
             // Taken in a statement of its own, so that the lock is free while compressing
@@ -193,6 +193,14 @@ impl PngJob {
         Ok(png)
     }
 
+    pub fn encode_once(&mut self, quality: u8) -> Result<Vec<u8>> {
+        if quality < 100 {
+            return self.encode(quality, Effort::Final);
+        }
+        let rgba = std::mem::take(&mut self.rgba);
+        Ok(self.lossless(rgba.into(), Effort::Final))
+    }
+
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn quantize(&self, quality: u8) -> Result<Raster<'_>> {
         let pixels = bytemuck::cast_slice(&self.rgba);
@@ -213,13 +221,14 @@ impl PngJob {
         ))
     }
 
-    fn lossless(&self, effort: Effort) -> Vec<u8> {
-        let opaque = is_opaque(&self.rgba);
+    fn lossless(&self, rgba: Cow<[u8]>, effort: Effort) -> Vec<u8> {
+        let opaque = is_opaque(&rgba);
         let icc = self.meta.icc.as_ref();
-        let gray = icc.is_none_or(|p| icc_matches(p, true)) && is_gray::<4>(&self.rgba);
+        let gray = icc.is_none_or(|p| icc_matches(p, true)) && is_gray::<4>(&rgba);
 
-        let mut candidates = vec![Raster::truecolor(&self.rgba, self.width, gray, opaque)];
-        if let Some((palette, indices)) = exact_palette(&self.rgba) {
+        let exact = exact_palette(&rgba);
+        let mut candidates = vec![Raster::truecolor(rgba, self.width, gray, opaque)];
+        if let Some((palette, indices)) = exact {
             candidates.push(Raster::indexed(&palette, indices, self.width));
         }
         let best_within = match effort {
@@ -283,20 +292,20 @@ impl<'a> Raster<'a> {
         self.rows.len() / self.row_bytes
     }
 
-    fn truecolor(rgba: &'a [u8], width: u32, gray: bool, opaque: bool) -> Self {
+    fn truecolor(rgba: Cow<'a, [u8]>, width: u32, gray: bool, opaque: bool) -> Self {
         let (color_type, filter_bpp, rows) = match (gray, opaque) {
-            (true, true) => (COLOR_GRAY, 1, map_pixels(rgba, |[v, _, _, _]| [v]).into()),
+            (true, true) => (COLOR_GRAY, 1, map_pixels(&rgba, |[v, _, _, _]| [v]).into()),
             (true, false) => (
                 COLOR_GRAY_ALPHA,
                 2,
-                map_pixels(rgba, |[v, _, _, a]| [v, a]).into(),
+                map_pixels(&rgba, |[v, _, _, a]| [v, a]).into(),
             ),
             (false, true) => (
                 COLOR_RGB,
                 3,
-                map_pixels(rgba, |[r, g, b, _]| [r, g, b]).into(),
+                map_pixels(&rgba, |[r, g, b, _]| [r, g, b]).into(),
             ),
-            (false, false) => (COLOR_RGBA, 4, rgba.into()),
+            (false, false) => (COLOR_RGBA, 4, rgba),
         };
         Self {
             color_type,
@@ -620,10 +629,10 @@ mod tests {
                     *b = *r;
                 }
             }
-            let job = PngJob::new(37, 23, src.clone(), 256, 1.0, Metadata::default());
-            for effort in [Effort::Search { cap: u64::MAX }, Effort::Final] {
-                let png = job.encode(100, effort).unwrap();
-                assert_eq!(decode(&png, 1).unwrap().pixels.into_rgba(), src);
+            let mut job = PngJob::new(37, 23, src.clone(), 256, 1.0, Metadata::default());
+            let searched = job.encode(100, Effort::Search { cap: u64::MAX });
+            for png in [searched, job.encode_once(100)] {
+                assert_eq!(decode(&png.unwrap(), 1).unwrap().pixels.into_rgba(), src);
             }
         }
     }

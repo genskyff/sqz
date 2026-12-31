@@ -1,6 +1,7 @@
 use anyhow::{Result, anyhow};
 use zenjpeg::encoder::{
-    ChromaSubsampling, EncoderConfig, Exif, OptimizationPreset, PixelLayout, Quality,
+    ChromaSubsampling, EncoderConfig, Exif, OptimizationPreset, ParallelEncoding, PixelLayout,
+    Quality, Unstoppable,
 };
 
 use super::{icc_matches, is_gray, is_opaque};
@@ -18,6 +19,7 @@ pub struct JpegJob {
     pixels: Vec<u8>,
     layout: PixelLayout,
     chroma: ChromaSubsampling,
+    parallel: bool,
     meta: Metadata,
 }
 
@@ -28,6 +30,7 @@ impl JpegJob {
         pixels: Pixels,
         chroma: Chroma,
         background: [u8; 3],
+        parallel: bool,
         meta: Metadata,
     ) -> Self {
         let allow_gray = meta.icc.as_ref().is_none_or(|p| icc_matches(p, true));
@@ -55,6 +58,7 @@ impl JpegJob {
                 Chroma::C420 => ChromaSubsampling::Quarter,
                 Chroma::C444 => ChromaSubsampling::None,
             },
+            parallel,
             meta: Metadata {
                 icc: meta.icc.filter(|p| icc_matches(p, gray)),
                 exif: meta.exif.filter(|e| e.len() <= MAX_EXIF_BYTES),
@@ -64,8 +68,17 @@ impl JpegJob {
     }
 
     pub fn encode(&self, quality: u8) -> Result<Vec<u8>> {
+        self.encode_pixels(quality, &self.pixels)
+    }
+
+    pub fn encode_once(&mut self, quality: u8) -> Result<Vec<u8>> {
+        let pixels = std::mem::take(&mut self.pixels);
+        self.encode_pixels(quality, pixels)
+    }
+
+    fn encode_pixels(&self, quality: u8, pixels: impl AsRef<[u8]>) -> Result<Vec<u8>> {
         let q = Quality::ApproxMozjpeg(quality);
-        let config = if self.layout == PixelLayout::Gray8Srgb {
+        let mut config = if self.layout == PixelLayout::Gray8Srgb {
             EncoderConfig::grayscale(q)
         } else {
             EncoderConfig::ycbcr(q, self.chroma)
@@ -73,6 +86,9 @@ impl JpegJob {
         .optimization(OptimizationPreset::JpegliProgressive)
         // Some decoders, such as the Claude API, reject progressive JPEG with restart markers
         .restart_mcu_rows(0);
+        if self.parallel {
+            config = config.parallel(ParallelEncoding::Auto);
+        }
         let mut request = config.request();
         if let Some(icc) = &self.meta.icc {
             request = request.icc_profile(icc);
@@ -83,9 +99,14 @@ impl JpegJob {
         if let Some(xmp) = &self.meta.xmp {
             request = request.xmp(xmp);
         }
-        request
-            .encode_bytes(&self.pixels, self.width, self.height, self.layout)
-            .map_err(|e| anyhow!("cannot encode JPEG: {e}"))
+        let encode = || {
+            let mut encoder = request.encode_from_bytes(self.width, self.height, self.layout)?;
+            encoder.push_packed(pixels.as_ref(), Unstoppable)?;
+            // Memory peaks in the entropy coding that follows
+            drop(pixels);
+            encoder.finish()
+        };
+        encode().map_err(|e| anyhow!("cannot encode JPEG: {e}"))
     }
 }
 
@@ -108,8 +129,21 @@ mod tests {
     use super::*;
     use crate::decode::decode;
     use crate::fixtures::{
-        ROTATED_TIFF, ROTATED_XMP, assert_has_rotated_metadata, rotated_metadata,
+        ROTATED_TIFF, ROTATED_XMP, assert_has_rotated_metadata, gradient, rotated_metadata,
     };
+
+    fn job(width: u32, height: u32, parallel: bool, meta: Metadata) -> JpegJob {
+        let pixels = Pixels::Rgba(gradient(width, height, 255));
+        JpegJob::new(
+            width,
+            height,
+            pixels,
+            Chroma::C420,
+            [255; 3],
+            parallel,
+            meta,
+        )
+    }
 
     #[test]
     fn flatten_blends_alpha() {
@@ -121,13 +155,17 @@ mod tests {
     }
 
     #[test]
+    fn parallel_scans_give_the_same_jpeg_without_restart_markers() {
+        let jpeg = job(64, 48, false, Metadata::default()).encode(80).unwrap();
+        assert!(!jpeg.windows(2).any(|marker| marker == [0xFF, 0xDD]));
+        let mut parallel = job(64, 48, true, Metadata::default());
+        assert_eq!(parallel.encode(80).unwrap(), jpeg);
+        assert_eq!(parallel.encode_once(80).unwrap(), jpeg);
+    }
+
+    #[test]
     fn writes_metadata_unless_too_large() {
-        let encode = |meta: Metadata| {
-            let pixels = Pixels::Rgba([200, 100, 50, 255].repeat(8 * 4));
-            JpegJob::new(8, 4, pixels, Chroma::C420, [255; 3], meta)
-                .encode(80)
-                .unwrap()
-        };
+        let encode = |meta| job(8, 4, false, meta).encode(80).unwrap();
         assert_has_rotated_metadata(&encode(rotated_metadata()));
 
         let mut exif = ROTATED_TIFF.to_vec();

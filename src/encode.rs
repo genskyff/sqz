@@ -73,6 +73,8 @@ impl Encoder {
                 pixels,
                 cli.chroma,
                 cli.background,
+                // In a batch, threads that wait for scans would start more files and take more memory
+                cli.inputs.len() == 1,
                 meta,
             )),
             OutputFormat::Png => Encoder::Png(PngJob::new(
@@ -95,9 +97,18 @@ impl Encoder {
         }
     }
 
-    pub fn convert(&self) -> Result<Vec<u8>> {
+    /// For the only encode of an image: JPEG and lossless PNG free the pixels early
+    pub fn encode_once(&mut self, quality: u8) -> Result<Vec<u8>> {
         match self {
-            Encoder::Jpeg(_) | Encoder::Png(_) => self.encode(100, Effort::Final),
+            Encoder::Jpeg(job) => job.encode_once(quality),
+            Encoder::Png(job) => job.encode_once(quality),
+            Encoder::Webp(job) => job.encode(quality),
+        }
+    }
+
+    pub fn convert(&mut self) -> Result<Vec<u8>> {
+        match self {
+            Encoder::Jpeg(_) | Encoder::Png(_) => self.encode_once(100),
             Encoder::Webp(job) => job.lossless(),
         }
     }
