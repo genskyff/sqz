@@ -3,10 +3,6 @@ use std::path::PathBuf;
 use clap::{Parser, ValueEnum};
 
 /// Compress PNG, JPEG, HEIC and WebP images
-///
-/// Compresses at -q 75 by default; with -s, finds the highest quality that fits the size
-///
-/// The output keeps the input format by default, except that HEIC becomes JPEG
 #[derive(Debug, Parser)]
 #[command(name = "sqz", version)]
 pub struct Cli {
@@ -14,60 +10,60 @@ pub struct Cli {
     #[arg(required = true)]
     pub inputs: Vec<PathBuf>,
 
-    /// Output file, for a single input; its extension sets the format unless -f is given
-    #[arg(short, long, conflicts_with = "out_dir")]
+    /// Output file for a single input; its extension sets the format
+    #[arg(short, long, value_name = "FILE", conflicts_with = "out_dir")]
     pub output: Option<PathBuf>,
 
-    /// Output directory, by default that of the input file
-    #[arg(short = 'd', long)]
+    /// Output directory [default: that of the input]
+    #[arg(short = 'd', long, value_name = "DIR")]
     pub out_dir: Option<PathBuf>,
 
-    /// Suffix for output file names, default .min, or none with -d
+    /// Suffix for output names [default: .min, or none with -d]
     #[arg(long)]
     pub suffix: Option<String>,
 
-    /// Output format
-    #[arg(short, long, value_enum, ignore_case = true, default_value_t = FormatArg::Auto)]
+    /// Output format: jpeg, png or webp [default: that of the input, or jpeg for HEIC]
+    #[arg(short, long, value_enum, ignore_case = true, default_value_t = FormatArg::Auto, hide_default_value = true, hide_possible_values = true)]
     pub format: FormatArg,
 
-    /// Convert without reducing quality: PNG and WebP lossless, JPEG at q100; needs a format from -f or the extension of -o
+    /// Convert losslessly, or to JPEG at quality 100
     #[arg(short, long, conflicts_with_all = ["quality", "max_size", "min_quality", "best_effort", "colors", "dither"])]
     pub convert_only: bool,
 
-    /// Maximum long edge in pixels, after EXIF rotation; larger images are scaled down, smaller ones left alone
-    #[arg(short = 'e', long, value_parser = clap::value_parser!(u32).range(1..))]
+    /// Scale larger images down to this long edge
+    #[arg(short = 'e', long, value_name = "PIXELS", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_edge: Option<u32>,
 
-    /// Quality 0-100, default 75, where 100 is lossless for PNG; with -s it is the upper limit, default 95 for JPEG/WebP and 100 for PNG
-    #[arg(short, long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    /// Quality; 100 is lossless for PNG [default: 75, with -s up to 95 (PNG: 100)]
+    #[arg(short, long, value_name = "0-100", value_parser = clap::value_parser!(u8).range(0..=100))]
     pub quality: Option<u8>,
 
-    /// Maximum output size, such as 500KB, 1.5MB or 300KiB; KB=1000, KiB=1024
-    #[arg(short = 's', long, value_parser = parse_size)]
+    /// Use the highest quality that fits this size, such as 500KB or 1.5MiB
+    #[arg(short = 's', long, value_name = "SIZE", value_parser = parse_size)]
     pub max_size: Option<u64>,
 
-    /// Lowest quality for the -s search, default 1 for JPEG/WebP and 30 for PNG, whose colors degrade badly below that
-    #[arg(short = 'Q', long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    /// Lowest quality for -s [default: 1 (PNG: 30)]
+    #[arg(short = 'Q', long, value_name = "0-100", value_parser = clap::value_parser!(u8).range(0..=100))]
     pub min_quality: Option<u8>,
 
-    /// Write the smallest result when -s cannot be met, instead of failing without output
+    /// Write the lowest-quality result if -s cannot be met
     #[arg(short, long)]
     pub best_effort: bool,
 
-    /// JPEG chroma subsampling
-    #[arg(long, value_enum, default_value_t = Chroma::C420)]
+    /// JPEG chroma subsampling: 420, or 444 for text and line art
+    #[arg(long, value_enum, default_value_t = Chroma::C420, hide_possible_values = true)]
     pub chroma: Chroma,
 
-    /// Background for transparent images converted to JPEG, in hex RGB
-    #[arg(long, default_value = "ffffff", value_parser = parse_color)]
+    /// Background for transparent images converted to JPEG
+    #[arg(long, value_name = "RRGGBB", default_value = "ffffff", value_parser = parse_color)]
     pub background: [u8; 3],
 
-    /// Maximum number of colors for lossy PNG, 2-256
-    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(2..=256))]
+    /// Maximum number of colors for lossy PNG
+    #[arg(long, value_name = "2-256", default_value_t = 256, value_parser = clap::value_parser!(u32).range(2..=256))]
     pub colors: u32,
 
-    /// Dithering strength for lossy PNG, 0-1, default 1; if not given, -s retries without dithering when it cannot be met
-    #[arg(long, value_parser = parse_unit)]
+    /// Dithering strength for lossy PNG [default: 1, or 0 if -s needs it]
+    #[arg(long, value_name = "0-1", value_parser = parse_unit)]
     pub dither: Option<f32>,
 
     /// Drop ICC, EXIF and XMP
@@ -86,16 +82,16 @@ pub struct Cli {
     #[arg(long)]
     pub strip_xmp: bool,
 
-    /// Write a same-format result even if it is not smaller, instead of copying the original
+    /// Write a larger result instead of copying the original
     #[arg(long)]
     pub allow_larger: bool,
 
-    /// Overwrite existing output files, including the input file itself
+    /// Overwrite the output, even if it is the input
     #[arg(short = 'y', long)]
     pub overwrite: bool,
 
-    /// Number of threads, by default one per logical CPU
-    #[arg(short, long)]
+    /// Number of threads [default: one per logical CPU]
+    #[arg(short, long, value_name = "N")]
     pub jobs: Option<usize>,
 
     /// Print the results as JSON
@@ -121,10 +117,8 @@ pub enum FormatArg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Chroma {
-    /// 4:2:0, smaller, for photos
     #[value(name = "420")]
     C420,
-    /// 4:4:4, full chroma, for text and line art
     #[value(name = "444")]
     C444,
 }
