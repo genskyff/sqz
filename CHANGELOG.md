@@ -1,7 +1,5 @@
 # Changelog
 
-## [Unreleased]
-
 ## [1.7.1](https://github.com/genskyff/sqz/releases/tag/1.7.1) - 2027-01-01
 
 ### Fixed
