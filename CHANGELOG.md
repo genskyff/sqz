@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.7.1](https://github.com/genskyff/sqz/releases/tag/1.7.1) - 2027-01-01
+
 ### Fixed
 
 - Animated PNG is now rejected with an error, like animated WebP, instead of silently becoming a still image ([247093e](https://github.com/genskyff/sqz/commit/247093e)).
