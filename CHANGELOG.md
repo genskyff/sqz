@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.7.2](https://github.com/genskyff/sqz/releases/tag/1.7.2) - 2027-01-01
+
+### Changed
+
+- `--help` is down from 97 lines to 32, with one line per option, and `-h` now prints the same text ([451a3fb](https://github.com/genskyff/sqz/commit/451a3fb)).
+
 ## [1.7.1](https://github.com/genskyff/sqz/releases/tag/1.7.1) - 2027-01-01
 
 ### Fixed
