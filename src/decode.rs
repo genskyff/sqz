@@ -4,8 +4,9 @@ use std::io::Cursor;
 use anyhow::{Context, Result, anyhow, bail};
 use heic::heif::{FourCC, HeifContainer, Item, ItemType, Transform};
 use heic::{DecoderConfig, PixelLayout};
+use image::codecs::png::PngDecoder;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbImage, RgbaImage};
 use rayon::prelude::*;
 
 use crate::meta::{
@@ -314,18 +315,32 @@ pub fn sniff(data: &[u8]) -> Option<InputFormat> {
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn decode(data: &[u8], input_count: usize) -> Result<Decoded> {
     match sniff(data) {
-        Some(InputFormat::Png) => decode_with_image(data, ImageFormat::Png),
-        Some(InputFormat::Jpeg) => decode_with_image(data, ImageFormat::Jpeg),
+        Some(InputFormat::Png) => decode_png(data),
+        Some(InputFormat::Jpeg) => decode_jpeg(data),
         Some(InputFormat::Heic) => decode_heic(data, input_count),
         Some(InputFormat::Webp) => decode_webp(data),
         None => bail!("{UNSUPPORTED_INPUT}"),
     }
 }
 
-fn decode_with_image(data: &[u8], image_format: ImageFormat) -> Result<Decoded> {
-    let mut decoder = ImageReader::with_format(Cursor::new(data), image_format)
+fn decode_png(data: &[u8]) -> Result<Decoded> {
+    // What `ImageReader` does, but its decoder hides `is_apng`
+    let decoder = PngDecoder::with_limits(Cursor::new(data), Limits::default())
+        .context("cannot parse the image header")?;
+    if decoder.is_apng()? {
+        bail!("animated PNG is not supported");
+    }
+    decode_with_image(decoder)
+}
+
+fn decode_jpeg(data: &[u8]) -> Result<Decoded> {
+    let decoder = ImageReader::with_format(Cursor::new(data), ImageFormat::Jpeg)
         .into_decoder()
         .context("cannot parse the image header")?;
+    decode_with_image(decoder)
+}
+
+fn decode_with_image(mut decoder: impl ImageDecoder) -> Result<Decoded> {
     let icc = decoder.icc_profile().context("cannot read ICC")?;
     let exif = decoder.exif_metadata().context("cannot read EXIF")?;
     let xmp = decoder.xmp_metadata().context("cannot read XMP")?;
@@ -500,6 +515,17 @@ mod tests {
         );
         assert_eq!(sniff(b"RIFF\x24\x00\x00\x00WAVEfmt "), None);
         assert_eq!(sniff(b"GIF89a"), None);
+    }
+
+    #[test]
+    fn animated_png_is_rejected() {
+        /// Announces two frames
+        const ACTL: &[u8] = b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\xf3\x8d\x93\x70";
+        let png = std::fs::read(sample("sample.png")).unwrap();
+        // Right after the signature and IHDR
+        let apng = [&png[..33], ACTL, &png[33..]].concat();
+        let error = decode(&apng, 1).err().unwrap();
+        assert_eq!(error.to_string(), "animated PNG is not supported");
     }
 
     #[test]

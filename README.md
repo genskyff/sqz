@@ -38,6 +38,7 @@ See `sqz --help` for all options.
 - EXIF, XMP and ICC are kept by default, with orientation, dimensions and MWG regions updated. JPEG drops EXIF or XMP over about 64KiB
 - Only the 8-bit primary image of a HEIC is used, without the HDR gain map. Display P3 that is only tagged through nclx may look slightly pale
 - 16-bit PNG is reduced to 8-bit
+- Animated PNG and WebP are not supported
 - For batches of large images, `-j 4` limits the number of threads to lower memory usage
 - Exit codes: 0 for success, 1 if a file failed or could not meet the size limit, 2 for invalid arguments
 
